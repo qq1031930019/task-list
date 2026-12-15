@@ -5,12 +5,13 @@
 //! - 参数在 JS 侧使用 camelCase，Tauri 会自动映射到 Rust 的 snake_case 参数
 //! - 返回 `Result<T, String>` 时，`Err` 会以 Promise reject 的形式抛到前端
 
+use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tauri::menu::{
     AboutMetadata, Menu, MenuItem, PredefinedMenuItem, Submenu, HELP_SUBMENU_ID,
     WINDOW_SUBMENU_ID,
@@ -326,9 +327,13 @@ fn list_system_fonts() -> Result<Vec<String>, String> {
 const TODO_DATA_FILE: &str = "todo-state.json";
 const SETTINGS_SYNC_FILE: &str = "settings.json";
 const TEAM_TODO_FILE: &str = "team-task-list.json";
+/// 本地 Git 登录凭证文件（仅保存在应用数据目录，不写入 Git 配置文件）
+const GIT_CREDENTIALS_FILE: &str = "git-credentials.json";
 
 /// 串行化对本地同步缓存仓库的读写，避免拉取任务/配置或自动推送并发操作同一仓库
 static GIT_SYNC_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// 串行化本地 Git 凭证文件的读写
+static GIT_CREDENTIAL_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn lock_git_sync() -> std::sync::MutexGuard<'static, ()> {
     GIT_SYNC_LOCK.lock().unwrap_or_else(|err| err.into_inner())
@@ -372,7 +377,25 @@ fn redact_remote(message: &str, remote_url: &str) -> String {
     }
 }
 
-fn run_git(dir: &Path, args: &[&str]) -> Result<std::process::Output, String> {
+/// 通过临时环境配置注入凭证助手，仅在当前 Git 进程生效，不改写任何 Git 配置文件
+fn apply_local_git_credential(command: &mut Command, credential: &LocalGitCredential) {
+    command.env("TASK_LIST_GIT_USERNAME", &credential.username);
+    command.env("TASK_LIST_GIT_PASSWORD", &credential.password);
+    command.env("GIT_CONFIG_COUNT", "2");
+    command.env("GIT_CONFIG_KEY_0", "credential.helper");
+    command.env("GIT_CONFIG_VALUE_0", "");
+    command.env("GIT_CONFIG_KEY_1", "credential.helper");
+    command.env(
+        "GIT_CONFIG_VALUE_1",
+        "!f() { if test \"$1\" = get; then printf 'username=%s\\npassword=%s\\n' \"$TASK_LIST_GIT_USERNAME\" \"$TASK_LIST_GIT_PASSWORD\"; fi; }; f",
+    );
+}
+
+fn run_git_with_credential(
+    dir: &Path,
+    args: &[&str],
+    credential: Option<&LocalGitCredential>,
+) -> Result<std::process::Output, String> {
     let mut command = Command::new("git");
     command
         .current_dir(dir)
@@ -381,6 +404,9 @@ fn run_git(dir: &Path, args: &[&str]) -> Result<std::process::Output, String> {
     if std::env::var_os("GIT_SSH_COMMAND").is_none() {
         // 无终端环境，避免 SSH 等待交互输入
         command.env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes");
+    }
+    if let Some(credential) = credential {
+        apply_local_git_credential(&mut command, credential);
     }
     command.output().map_err(|err| {
         if err.kind() == std::io::ErrorKind::NotFound {
@@ -391,8 +417,16 @@ fn run_git(dir: &Path, args: &[&str]) -> Result<std::process::Output, String> {
     })
 }
 
-fn git_ok(dir: &Path, args: &[&str]) -> Result<String, String> {
-    let output = run_git(dir, args)?;
+fn run_git(dir: &Path, args: &[&str]) -> Result<std::process::Output, String> {
+    run_git_with_credential(dir, args, None)
+}
+
+fn git_ok_with_credential(
+    dir: &Path,
+    args: &[&str],
+    credential: Option<&LocalGitCredential>,
+) -> Result<String, String> {
+    let output = run_git_with_credential(dir, args, credential)?;
     if output.status.success() {
         return Ok(String::from_utf8_lossy(&output.stdout).trim().to_string());
     }
@@ -400,6 +434,10 @@ fn git_ok(dir: &Path, args: &[&str]) -> Result<String, String> {
     let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
     let detail = if stderr.is_empty() { stdout } else { stderr };
     Err(format!("Git 操作失败: {detail}"))
+}
+
+fn git_ok(dir: &Path, args: &[&str]) -> Result<String, String> {
+    git_ok_with_credential(dir, args, None)
 }
 
 /// 准备指定缓存目录对应的 Git 仓库；远程地址变化时重新初始化
@@ -455,25 +493,49 @@ fn ensure_team_git_repo(
     Ok(dir)
 }
 
-fn remote_branch_exists(dir: &Path, branch: &str) -> Result<bool, String> {
+/// 读取远端指定分支当前提交哈希；分支不存在时返回 None
+fn remote_branch_commit(
+    dir: &Path,
+    branch: &str,
+    credential: Option<&LocalGitCredential>,
+) -> Result<Option<String>, String> {
     let refspec = format!("refs/heads/{branch}");
-    let output = run_git(dir, &["ls-remote", "--heads", "origin", &refspec])?;
+    let output =
+        run_git_with_credential(dir, &["ls-remote", "--heads", "origin", &refspec], credential)?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
         return Err(format!("访问 Git 远端失败: {stderr}"));
     }
-    Ok(!String::from_utf8_lossy(&output.stdout).trim().is_empty())
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    for line in stdout.lines() {
+        let mut parts = line.split_whitespace();
+        let sha = parts.next();
+        let name = parts.next();
+        if name == Some(refspec.as_str()) {
+            return Ok(sha.map(|value| value.to_string()));
+        }
+    }
+    Ok(None)
+}
+
+fn remote_branch_exists(
+    dir: &Path,
+    branch: &str,
+    credential: Option<&LocalGitCredential>,
+) -> Result<bool, String> {
+    Ok(remote_branch_commit(dir, branch, credential)?.is_some())
 }
 
 fn pull_repo_file_from_dir(
     dir: &Path,
     branch: &str,
     file_name: &str,
+    credential: Option<&LocalGitCredential>,
 ) -> Result<Option<String>, String> {
-    if !remote_branch_exists(dir, branch)? {
+    if !remote_branch_exists(dir, branch, credential)? {
         return Ok(None);
     }
-    git_ok(dir, &["fetch", "origin", branch])?;
+    git_ok_with_credential(dir, &["fetch", "origin", branch], credential)?;
     let object = format!("FETCH_HEAD:{file_name}");
     let check = run_git(dir, &["cat-file", "-e", &object])?;
     if !check.status.success() {
@@ -494,8 +556,9 @@ fn pull_repo_file(
     file_name: &str,
 ) -> Result<Option<String>, String> {
     let _guard = lock_git_sync();
+    let credential = local_credential_for_remote(app, remote_url);
     let dir = ensure_git_repo(app, remote_url)?;
-    pull_repo_file_from_dir(&dir, branch, file_name)
+    pull_repo_file_from_dir(&dir, branch, file_name, credential.as_ref())
 }
 
 fn pull_todo_state(app: &AppHandle, remote_url: &str, branch: &str) -> Result<Option<String>, String> {
@@ -536,6 +599,14 @@ fn git_pull_app_settings(
 #[serde(rename_all = "camelCase")]
 struct GitPushResult {
     updated: bool,
+    commit: Option<String>,
+}
+
+/// Git 远端分支当前提交信息，用于定时检查远端是否有变更
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct GitRemoteRevision {
+    exists: bool,
     commit: Option<String>,
 }
 
@@ -706,48 +777,99 @@ fn ssh_credentials_available() -> bool {
     false
 }
 
-fn git_credential_helper_configured() -> bool {
-    match Command::new("git")
-        .args(["config", "--get-all", "credential.helper"])
-        .output()
-    {
-        Ok(output) => {
-            output.status.success() && !String::from_utf8_lossy(&output.stdout).trim().is_empty()
-        }
-        Err(_) => false,
-    }
+/// 本机保存的 Git 登录凭证：仅写入应用本地数据目录，不写入 Git 配置文件
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct LocalGitCredential {
+    username: String,
+    password: String,
 }
 
-/// 未配置 credential.helper 时为当前用户配置默认凭证助手，确保 approve 能持久化登录态
-fn ensure_git_credential_helper() -> Result<(), String> {
-    if git_credential_helper_configured() {
-        return Ok(());
-    }
-    let helper = if cfg!(target_os = "macos") {
-        "osxkeychain"
-    } else if cfg!(target_os = "windows") {
-        "manager"
-    } else {
-        "store"
+fn lock_git_credentials() -> std::sync::MutexGuard<'static, ()> {
+    GIT_CREDENTIAL_LOCK
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+}
+
+fn git_credentials_path(app: &AppHandle) -> Result<PathBuf, String> {
+    app_data_file(app, GIT_CREDENTIALS_FILE)
+}
+
+fn git_credential_key(protocol: &str, host: &str) -> String {
+    format!("{protocol}://{}", host.trim().to_lowercase())
+}
+
+fn read_local_git_credentials(
+    app: &AppHandle,
+) -> Result<HashMap<String, LocalGitCredential>, String> {
+    let path = git_credentials_path(app)?;
+    let content = match std::fs::read_to_string(&path) {
+        Ok(content) => content,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(HashMap::new()),
+        Err(err) => return Err(format!("读取本地 Git 凭证失败: {err}")),
     };
-    let output = Command::new("git")
-        .args(["config", "--global", "credential.helper", helper])
-        .output()
-        .map_err(|err| {
-            if err.kind() == std::io::ErrorKind::NotFound {
-                "未找到 git 命令，请先安装 Git".to_string()
-            } else {
-                format!("执行 Git 命令失败: {err}")
-            }
-        })?;
-    if !output.status.success() {
-        let detail = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        return Err(format!("配置 Git 凭证管理器失败: {detail}"));
+    if content.trim().is_empty() {
+        return Ok(HashMap::new());
     }
+    serde_json::from_str(&content).map_err(|_| "本地 Git 凭证文件格式无效".to_string())
+}
+
+fn write_local_git_credentials(
+    app: &AppHandle,
+    credentials: &HashMap<String, LocalGitCredential>,
+) -> Result<(), String> {
+    let path = git_credentials_path(app)?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|err| format!("创建应用数据目录失败: {err}"))?;
+    }
+    let json = serde_json::to_string_pretty(credentials)
+        .map_err(|err| format!("序列化本地 Git 凭证失败: {err}"))?;
+    let staging = path.with_extension("json.tmp");
+    std::fs::write(&staging, json.as_bytes())
+        .map_err(|err| format!("写入本地 Git 凭证失败: {err}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // 仅当前用户可读写本地凭证文件
+        std::fs::set_permissions(&staging, std::fs::Permissions::from_mode(0o600))
+            .map_err(|err| format!("设置本地 Git 凭证权限失败: {err}"))?;
+    }
+    std::fs::rename(&staging, &path).map_err(|err| format!("保存本地 Git 凭证失败: {err}"))?;
     Ok(())
 }
 
-fn check_git_credentials(remote_url: &str) -> Result<GitCredentialStatus, String> {
+fn save_local_git_credential(
+    app: &AppHandle,
+    protocol: &str,
+    host: &str,
+    username: &str,
+    password: &str,
+) -> Result<(), String> {
+    let _guard = lock_git_credentials();
+    let mut credentials = read_local_git_credentials(app)?;
+    credentials.insert(
+        git_credential_key(protocol, host),
+        LocalGitCredential {
+            username: username.to_string(),
+            password: password.to_string(),
+        },
+    );
+    write_local_git_credentials(app, &credentials)
+}
+
+fn local_credential_for_remote(app: &AppHandle, remote_url: &str) -> Option<LocalGitCredential> {
+    let info = parse_git_remote(remote_url).ok()?;
+    if info.protocol != "https" && info.protocol != "http" {
+        return None;
+    }
+    let _guard = lock_git_credentials();
+    let credentials = read_local_git_credentials(app).ok()?;
+    credentials
+        .get(&git_credential_key(&info.protocol, &info.host))
+        .filter(|credential| !credential.username.is_empty() && !credential.password.is_empty())
+        .cloned()
+}
+
+fn check_git_credentials(app: &AppHandle, remote_url: &str) -> Result<GitCredentialStatus, String> {
     let url = remote_url.trim();
     validate_git_config(url, "main")?;
     let info = parse_git_remote(url)?;
@@ -795,6 +917,15 @@ fn check_git_credentials(remote_url: &str) -> Result<GitCredentialStatus, String
                     message: None,
                 });
             }
+            if let Some(local) = local_credential_for_remote(app, url) {
+                return Ok(GitCredentialStatus {
+                    authenticated: true,
+                    protocol: protocol.to_string(),
+                    host: info.host,
+                    username: Some(local.username),
+                    message: None,
+                });
+            }
             let mut input = format!("protocol={protocol}\nhost={}\n", info.host);
             if let Some(username) = info.username.as_deref() {
                 input.push_str(&format!("username={username}\n"));
@@ -825,6 +956,7 @@ fn check_git_credentials(remote_url: &str) -> Result<GitCredentialStatus, String
 }
 
 fn store_git_credentials(
+    app: &AppHandle,
     remote_url: &str,
     username: &str,
     password: &str,
@@ -845,21 +977,13 @@ fn store_git_credentials(
     if username.contains(['\n', '\r', '\0']) || password.contains(['\n', '\r', '\0']) {
         return Err("用户名或密码包含无效字符".to_string());
     }
-    ensure_git_credential_helper()?;
-    let credential_input = format!(
-        "protocol={}\nhost={}\nusername={}\npassword={}\n\n",
-        info.protocol, info.host, username, password
-    );
-    let approve = run_git_input(&credential_input, &["credential", "approve"])?;
-    if !approve.status.success() {
-        let detail = String::from_utf8_lossy(&approve.stderr).trim().to_string();
-        return Err(format!(
-            "保存 Git 登录凭证失败: {}",
-            redact_remote(&detail, url)
-        ));
-    }
 
-    // 通过远端探测验证登录凭证是否可用
+    let credential = LocalGitCredential {
+        username: username.to_string(),
+        password: password.to_string(),
+    };
+
+    // 通过远端探测验证登录凭证是否可用；仅使用本次输入的凭证，不读写 Git 配置文件
     let mut verify = Command::new("git");
     verify
         .args(["ls-remote", "--heads", url])
@@ -872,6 +996,7 @@ fn store_git_credentials(
     } else {
         verify.env("GIT_ASKPASS", "false");
     }
+    apply_local_git_credential(&mut verify, &credential);
     let verify_output = verify.output().map_err(|err| {
         if err.kind() == std::io::ErrorKind::NotFound {
             "未找到 git 命令，请先安装 Git".to_string()
@@ -880,12 +1005,6 @@ fn store_git_credentials(
         }
     })?;
     if !verify_output.status.success() {
-        // 清除无效凭证，避免后续检测误判为已登录
-        let reject_input = format!(
-            "protocol={}\nhost={}\nusername={}\n\n",
-            info.protocol, info.host, username
-        );
-        let _ = run_git_input(&reject_input, &["credential", "reject"]);
         let stderr = String::from_utf8_lossy(&verify_output.stderr)
             .trim()
             .to_string();
@@ -899,6 +1018,9 @@ fn store_git_credentials(
         ));
     }
 
+    // 验证通过后仅保存到应用本地凭证文件
+    save_local_git_credential(app, &info.protocol, &info.host, username, password)?;
+
     Ok(GitCredentialStatus {
         authenticated: true,
         protocol: info.protocol,
@@ -909,17 +1031,18 @@ fn store_git_credentials(
 }
 
 #[tauri::command]
-fn git_check_credentials(remote_url: String) -> Result<GitCredentialStatus, String> {
-    check_git_credentials(&remote_url).map_err(|err| redact_remote(&err, &remote_url))
+fn git_check_credentials(app: AppHandle, remote_url: String) -> Result<GitCredentialStatus, String> {
+    check_git_credentials(&app, &remote_url).map_err(|err| redact_remote(&err, &remote_url))
 }
 
 #[tauri::command]
 fn git_store_credentials(
+    app: AppHandle,
     remote_url: String,
     username: String,
     password: String,
 ) -> Result<GitCredentialStatus, String> {
-    store_git_credentials(&remote_url, &username, &password)
+    store_git_credentials(&app, &remote_url, &username, &password)
         .map_err(|err| redact_remote(&err, &remote_url))
 }
 
@@ -931,8 +1054,9 @@ fn push_todo_state(
     settings_json: Option<&str>,
 ) -> Result<GitPushResult, String> {
     let _guard = lock_git_sync();
+    let credential = local_credential_for_remote(app, remote_url);
     let dir = ensure_git_repo(app, remote_url)?;
-    prepare_repo_branch(&dir, branch)?;
+    prepare_repo_branch(&dir, branch, credential.as_ref())?;
 
     let data_path = dir.join(TODO_DATA_FILE);
     std::fs::write(&data_path, state_json.as_bytes())
@@ -949,7 +1073,7 @@ fn push_todo_state(
     }
 
     let message = format!("chore: sync task data and settings {}", now_ms());
-    commit_and_push_files(&dir, branch, files.as_slice(), &message)
+    commit_and_push_files(&dir, branch, files.as_slice(), &message, credential.as_ref())
 }
 
 #[tauri::command]
@@ -977,8 +1101,9 @@ fn pull_team_state(
     branch: &str,
 ) -> Result<Option<String>, String> {
     let _guard = lock_git_sync();
+    let credential = local_credential_for_remote(app, remote_url);
     let dir = ensure_team_git_repo(app, remote_url, branch)?;
-    pull_repo_file_from_dir(&dir, branch, TEAM_TODO_FILE)
+    pull_repo_file_from_dir(&dir, branch, TEAM_TODO_FILE, credential.as_ref())
 }
 
 #[tauri::command]
@@ -992,9 +1117,48 @@ fn git_pull_team_state(
         .map_err(|err| redact_remote(&err, &remote_url))
 }
 
-fn prepare_repo_branch(dir: &Path, branch: &str) -> Result<(), String> {
-    if remote_branch_exists(dir, branch)? {
-        git_ok(dir, &["fetch", "origin", branch])?;
+fn check_remote_revision(
+    app: &AppHandle,
+    remote_url: &str,
+    branch: &str,
+    scope: &str,
+) -> Result<GitRemoteRevision, String> {
+    let _guard = lock_git_sync();
+    let credential = local_credential_for_remote(app, remote_url);
+    let dir = match scope {
+        "team" => ensure_team_git_repo(app, remote_url, branch)?,
+        _ => ensure_git_repo(app, remote_url)?,
+    };
+    let commit = remote_branch_commit(&dir, branch, credential.as_ref())?;
+    Ok(GitRemoteRevision {
+        exists: commit.is_some(),
+        commit,
+    })
+}
+
+#[tauri::command]
+fn git_remote_revision(
+    app: AppHandle,
+    remote_url: String,
+    branch: String,
+    scope: String,
+) -> Result<GitRemoteRevision, String> {
+    validate_git_config(&remote_url, &branch)?;
+    let scope = scope.trim();
+    if scope != "personal" && scope != "team" {
+        return Err("未知的 Git 远端检查范围".to_string());
+    }
+    check_remote_revision(&app, remote_url.trim(), branch.trim(), scope)
+        .map_err(|err| redact_remote(&err, &remote_url))
+}
+
+fn prepare_repo_branch(
+    dir: &Path,
+    branch: &str,
+    credential: Option<&LocalGitCredential>,
+) -> Result<(), String> {
+    if remote_branch_exists(dir, branch, credential)? {
+        git_ok_with_credential(dir, &["fetch", "origin", branch], credential)?;
         git_ok(dir, &["checkout", "-f", "-B", branch, "FETCH_HEAD"])?;
     } else {
         let has_head = run_git(dir, &["rev-parse", "--verify", "HEAD"])?
@@ -1014,6 +1178,7 @@ fn commit_and_push_files(
     branch: &str,
     files: &[&str],
     message: &str,
+    credential: Option<&LocalGitCredential>,
 ) -> Result<GitPushResult, String> {
     let mut add_args = vec!["add", "--"];
     add_args.extend(files);
@@ -1039,7 +1204,11 @@ fn commit_and_push_files(
             message,
         ],
     )?;
-    git_ok(dir, &["push", "origin", &format!("HEAD:refs/heads/{branch}")])?;
+    git_ok_with_credential(
+        dir,
+        &["push", "origin", &format!("HEAD:refs/heads/{branch}")],
+        credential,
+    )?;
     let commit = git_ok(dir, &["rev-parse", "--short", "HEAD"]).ok();
     Ok(GitPushResult {
         updated: true,
@@ -1054,15 +1223,16 @@ fn push_team_state(
     state_json: &str,
 ) -> Result<GitPushResult, String> {
     let _guard = lock_git_sync();
+    let credential = local_credential_for_remote(app, remote_url);
     let dir = ensure_team_git_repo(app, remote_url, branch)?;
-    prepare_repo_branch(&dir, branch)?;
+    prepare_repo_branch(&dir, branch, credential.as_ref())?;
 
     let data_path = dir.join(TEAM_TODO_FILE);
     std::fs::write(&data_path, state_json.as_bytes())
         .map_err(|err| format!("写入团队任务数据失败: {err}"))?;
 
     let message = format!("chore: sync team task list {}", now_ms());
-    commit_and_push_files(&dir, branch, &[TEAM_TODO_FILE], &message)
+    commit_and_push_files(&dir, branch, &[TEAM_TODO_FILE], &message, credential.as_ref())
 }
 
 #[tauri::command]
@@ -1207,7 +1377,8 @@ pub fn run() {
             git_pull_team_state,
             git_push_team_state,
             git_check_credentials,
-            git_store_credentials
+            git_store_credentials,
+            git_remote_revision
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
