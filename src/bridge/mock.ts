@@ -2,6 +2,7 @@
  * 浏览器模拟层：`npm run dev` 直接用浏览器打开时没有 Rust 进程，
  * 这里按同样的命令签名返回假数据，保证 UI 与类型契约仍可调试。
  */
+import { COMMON_FONT_FAMILIES } from "../settings";
 import type { NativeArgs, NativeCommandName, NativeResult, TickPayload } from "./types";
 
 type TickListener = (payload: TickPayload) => void;
@@ -83,6 +84,10 @@ function validateGitConfig(remoteUrl: string, branch: string): void {
 
 function gitRemoteKey(remoteUrl: string, branch: string): string {
   return `task-list.git-remote:${remoteUrl.trim()}#${branch.trim()}`;
+}
+
+function gitRemoteSettingsKey(remoteUrl: string, branch: string): string {
+  return `task-list.git-remote-settings:${remoteUrl.trim()}#${branch.trim()}`;
 }
 
 type MockHandlers = {
@@ -174,6 +179,8 @@ const handlers: MockHandlers = {
     return null;
   },
 
+  list_system_fonts: async () => [...COMMON_FONT_FAMILIES],
+
   git_pull_todo_state: async ({ remoteUrl, branch }) => {
     validateGitConfig(remoteUrl, branch);
     try {
@@ -183,15 +190,33 @@ const handlers: MockHandlers = {
     }
   },
 
-  git_push_todo_state: async ({ remoteUrl, branch, stateJson }) => {
+  git_pull_app_settings: async ({ remoteUrl, branch }) => {
+    validateGitConfig(remoteUrl, branch);
+    try {
+      return window.localStorage.getItem(gitRemoteSettingsKey(remoteUrl, branch));
+    } catch {
+      throw "浏览器模拟远端读取失败";
+    }
+  },
+
+  git_push_todo_state: async ({ remoteUrl, branch, stateJson, settingsJson }) => {
     validateGitConfig(remoteUrl, branch);
     try {
       const key = gitRemoteKey(remoteUrl, branch);
+      const settingsKey = gitRemoteSettingsKey(remoteUrl, branch);
       const previous = window.localStorage.getItem(key);
-      if (previous === stateJson) {
+      const previousSettings = window.localStorage.getItem(settingsKey);
+      const hasSettings = typeof settingsJson === "string";
+      const settingsChanged = hasSettings && previousSettings !== settingsJson;
+      if (previous === stateJson && !settingsChanged) {
         return { updated: false, commit: null };
       }
-      window.localStorage.setItem(key, stateJson);
+      if (previous !== stateJson) {
+        window.localStorage.setItem(key, stateJson);
+      }
+      if (settingsChanged && typeof settingsJson === "string") {
+        window.localStorage.setItem(settingsKey, settingsJson);
+      }
       return { updated: true, commit: "mock" };
     } catch {
       throw "浏览器模拟远端写入失败";

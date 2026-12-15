@@ -237,7 +237,100 @@ fn save_app_settings(app: AppHandle, settings_json: String) -> Result<(), String
     Ok(())
 }
 
+/// 读取本机已安装字体族名称（展示名），供外观设置选择界面字体
+#[cfg(target_os = "macos")]
+fn collect_system_font_families() -> Result<Vec<String>, String> {
+    const SCRIPT: &str = r#"ObjC.import("AppKit"); var families = ObjC.deepUnwrap($.NSFontManager.sharedFontManager.availableFontFamilies) || []; families.join("\n");"#;
+    let output = Command::new("osascript")
+        .args(["-l", "JavaScript", "-e", SCRIPT])
+        .output()
+        .map_err(|err| format!("无法启动字体读取命令: {err}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("读取系统字体失败: {}", stderr.trim()));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(|line| line.trim().to_string())
+        .filter(|line| !line.is_empty())
+        .collect())
+}
+
+/// Linux 下通过 fontconfig 的 fc-list 读取字体族
+#[cfg(target_os = "linux")]
+fn collect_system_font_families() -> Result<Vec<String>, String> {
+    let output = Command::new("fc-list")
+        .args([":", "family"])
+        .output()
+        .map_err(|err| format!("无法启动 fc-list: {err}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("读取系统字体失败: {}", stderr.trim()));
+    }
+    let mut families = Vec::new();
+    for line in String::from_utf8_lossy(&output.stdout).lines() {
+        for name in line.split(',') {
+            let name = name.trim();
+            if !name.is_empty() {
+                families.push(name.to_string());
+            }
+        }
+    }
+    Ok(families)
+}
+
+/// Windows 下通过 .NET InstalledFontCollection 读取字体族
+#[cfg(target_os = "windows")]
+fn collect_system_font_families() -> Result<Vec<String>, String> {
+    const SCRIPT: &str = "Add-Type -AssemblyName System.Drawing; (New-Object System.Drawing.Text.InstalledFontCollection).Families | ForEach-Object { $_.Name }";
+    let output = Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", SCRIPT])
+        .output()
+        .map_err(|err| format!("无法启动 PowerShell: {err}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("读取系统字体失败: {}", stderr.trim()));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(|line| line.trim().to_string())
+        .filter(|line| !line.is_empty())
+        .collect())
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+fn collect_system_font_families() -> Result<Vec<String>, String> {
+    Ok(Vec::new())
+}
+
+#[tauri::command]
+fn list_system_fonts() -> Result<Vec<String>, String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut families = Vec::new();
+    for raw in collect_system_font_families()? {
+        let name = raw.trim();
+        if name.is_empty() || name.starts_with('.') || name.chars().count() > 80 {
+            continue;
+        }
+        if seen.insert(name.to_lowercase()) {
+            families.push(name.to_string());
+            if families.len() >= 800 {
+                break;
+            }
+        }
+    }
+    Ok(families)
+}
+
 const TODO_DATA_FILE: &str = "todo-state.json";
+const SETTINGS_SYNC_FILE: &str = "settings.json";
+
+/// 串行化对本地同步缓存仓库的读写，避免拉取任务/配置或自动推送并发操作同一仓库
+static GIT_SYNC_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn lock_git_sync() -> std::sync::MutexGuard<'static, ()> {
+    GIT_SYNC_LOCK.lock().unwrap_or_else(|err| err.into_inner())
+}
 
 fn validate_git_config(remote_url: &str, branch: &str) -> Result<(), String> {
     let url = remote_url.trim();
@@ -343,13 +436,19 @@ fn remote_branch_exists(dir: &Path, branch: &str) -> Result<bool, String> {
     Ok(!String::from_utf8_lossy(&output.stdout).trim().is_empty())
 }
 
-fn pull_todo_state(app: &AppHandle, remote_url: &str, branch: &str) -> Result<Option<String>, String> {
+fn pull_repo_file(
+    app: &AppHandle,
+    remote_url: &str,
+    branch: &str,
+    file_name: &str,
+) -> Result<Option<String>, String> {
+    let _guard = lock_git_sync();
     let dir = ensure_git_repo(app, remote_url)?;
     if !remote_branch_exists(&dir, branch)? {
         return Ok(None);
     }
     git_ok(&dir, &["fetch", "origin", branch])?;
-    let object = format!("FETCH_HEAD:{TODO_DATA_FILE}");
+    let object = format!("FETCH_HEAD:{file_name}");
     let check = run_git(&dir, &["cat-file", "-e", &object])?;
     if !check.status.success() {
         return Ok(None);
@@ -357,9 +456,13 @@ fn pull_todo_state(app: &AppHandle, remote_url: &str, branch: &str) -> Result<Op
     let output = run_git(&dir, &["show", &object])?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        return Err(format!("读取远端任务数据失败: {stderr}"));
+        return Err(format!("读取远端同步文件失败: {stderr}"));
     }
     Ok(Some(String::from_utf8_lossy(&output.stdout).to_string()))
+}
+
+fn pull_todo_state(app: &AppHandle, remote_url: &str, branch: &str) -> Result<Option<String>, String> {
+    pull_repo_file(app, remote_url, branch, TODO_DATA_FILE)
 }
 
 #[tauri::command]
@@ -370,6 +473,25 @@ fn git_pull_todo_state(
 ) -> Result<Option<String>, String> {
     validate_git_config(&remote_url, &branch)?;
     pull_todo_state(&app, remote_url.trim(), branch.trim())
+        .map_err(|err| redact_remote(&err, &remote_url))
+}
+
+fn pull_app_settings(
+    app: &AppHandle,
+    remote_url: &str,
+    branch: &str,
+) -> Result<Option<String>, String> {
+    pull_repo_file(app, remote_url, branch, SETTINGS_SYNC_FILE)
+}
+
+#[tauri::command]
+fn git_pull_app_settings(
+    app: AppHandle,
+    remote_url: String,
+    branch: String,
+) -> Result<Option<String>, String> {
+    validate_git_config(&remote_url, &branch)?;
+    pull_app_settings(&app, remote_url.trim(), branch.trim())
         .map_err(|err| redact_remote(&err, &remote_url))
 }
 
@@ -385,7 +507,9 @@ fn push_todo_state(
     remote_url: &str,
     branch: &str,
     state_json: &str,
+    settings_json: Option<&str>,
 ) -> Result<GitPushResult, String> {
+    let _guard = lock_git_sync();
     let dir = ensure_git_repo(app, remote_url)?;
 
     if remote_branch_exists(&dir, branch)? {
@@ -405,7 +529,20 @@ fn push_todo_state(
     let data_path = dir.join(TODO_DATA_FILE);
     std::fs::write(&data_path, state_json.as_bytes())
         .map_err(|err| format!("写入同步文件失败: {err}"))?;
-    git_ok(&dir, &["add", "--", TODO_DATA_FILE])?;
+
+    let mut files: Vec<&str> = vec![TODO_DATA_FILE];
+    if let Some(settings_json) = settings_json {
+        if !settings_json.trim().is_empty() {
+            let settings_path = dir.join(SETTINGS_SYNC_FILE);
+            std::fs::write(&settings_path, settings_json.as_bytes())
+                .map_err(|err| format!("写入同步配置失败: {err}"))?;
+            files.push(SETTINGS_SYNC_FILE);
+        }
+    }
+
+    let mut add_args = vec!["add", "--"];
+    add_args.extend(files);
+    git_ok(&dir, add_args.as_slice())?;
 
     let diff = run_git(&dir, &["diff", "--cached", "--quiet"])?;
     if diff.status.success() {
@@ -415,7 +552,7 @@ fn push_todo_state(
         });
     }
 
-    let message = format!("chore: sync todo data {}", now_ms());
+    let message = format!("chore: sync task data and settings {}", now_ms());
     git_ok(
         &dir,
         &[
@@ -442,10 +579,17 @@ fn git_push_todo_state(
     remote_url: String,
     branch: String,
     state_json: String,
+    settings_json: Option<String>,
 ) -> Result<GitPushResult, String> {
     validate_git_config(&remote_url, &branch)?;
-    push_todo_state(&app, remote_url.trim(), branch.trim(), &state_json)
-        .map_err(|err| redact_remote(&err, &remote_url))
+    push_todo_state(
+        &app,
+        remote_url.trim(),
+        branch.trim(),
+        &state_json,
+        settings_json.as_deref(),
+    )
+    .map_err(|err| redact_remote(&err, &remote_url))
 }
 
 /// 构建应用菜单：在默认菜单基础上，于 macOS 应用菜单 / 其他平台 File 菜单中加入「设置…」（Cmd/Ctrl+,）
@@ -571,7 +715,9 @@ pub fn run() {
             save_todo_state,
             load_app_settings,
             save_app_settings,
+            list_system_fonts,
             git_pull_todo_state,
+            git_pull_app_settings,
             git_push_todo_state
         ])
         .run(tauri::generate_context!())

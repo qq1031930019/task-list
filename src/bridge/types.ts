@@ -43,11 +43,15 @@ export interface NativeCommands {
   load_app_settings: { args: undefined; result: string | null };
   /** 保存设置 JSON（应用数据目录 settings.json） */
   save_app_settings: { args: { settingsJson: string }; result: null };
+  /** 读取本机已安装字体族名称列表 */
+  list_system_fonts: { args: undefined; result: string[] };
   /** 从 Git 远端读取 todo-state.json；远端无数据时返回 null */
   git_pull_todo_state: { args: { remoteUrl: string; branch: string }; result: string | null };
-  /** 将当前任务数据提交并推送到 Git 远端 */
+  /** 从 Git 远端读取同步配置 settings.json；远端无配置时返回 null */
+  git_pull_app_settings: { args: { remoteUrl: string; branch: string }; result: string | null };
+  /** 将当前任务数据与本地配置提交并推送到 Git 远端 */
   git_push_todo_state: {
-    args: { remoteUrl: string; branch: string; stateJson: string };
+    args: { remoteUrl: string; branch: string; stateJson: string; settingsJson: string | null };
     result: GitPushResult;
   };
 }

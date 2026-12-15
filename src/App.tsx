@@ -11,8 +11,14 @@ import { Sidebar } from "./components/Sidebar";
 import { TaskDetail } from "./components/TaskDetail";
 import { TaskPane } from "./components/TaskPane";
 import {
+  DARK_THEME_COLOR_ID,
+  DEFAULT_FONT_SIZE,
   DEFAULT_SETTINGS,
+  buildFontStack,
+  buildSyncSettingsJson,
   getThemeColor,
+  mergeRemoteSettingsJson,
+  normalizeFontSize,
   normalizeSettings,
   sanitizeSettings,
   validateDataDir,
@@ -68,6 +74,7 @@ function App() {
   const [settingsReady, setSettingsReady] = useState(false);
   const [syncError, setSyncError] = useState<string | null>(null);
   const lastSyncedJsonRef = useRef<string | null>(null);
+  const lastSyncedSettingsRef = useRef<string | null>(null);
   const pushQueueRef = useRef<Promise<unknown>>(Promise.resolve());
 
   useEffect(() => {
@@ -116,13 +123,16 @@ function App() {
     };
   }, []);
 
-  // 建立本地数据与远端同步的基线，避免启动后立即推送
+  // 建立本地数据、配置与远端同步的基线，避免启动后立即推送
   useEffect(() => {
     if (!state || !settingsReady) return;
     if (lastSyncedJsonRef.current === null) {
       lastSyncedJsonRef.current = JSON.stringify(state);
     }
-  }, [state, settingsReady]);
+    if (lastSyncedSettingsRef.current === null) {
+      lastSyncedSettingsRef.current = buildSyncSettingsJson(settings);
+    }
+  }, [state, settings, settingsReady]);
 
   const counts = useMemo(() => {
     if (!state) return null;
@@ -303,13 +313,21 @@ function App() {
   }, [handleOpenSettings]);
 
   // 串行化推送请求，避免并发操作同一个 Git 缓存仓库
-  const pushState = useCallback((config: AppSettings, stateJson: string) => {
-    const run = pushQueueRef.current.then(() =>
-      bridge.gitPushTodoState(config.gitRemoteUrl, config.gitBranch, stateJson),
-    );
-    pushQueueRef.current = run.catch(() => undefined);
-    return run;
-  }, []);
+  const pushState = useCallback(
+    (config: AppSettings, stateJson: string, settingsJson: string | null) => {
+      const run = pushQueueRef.current.then(() =>
+        bridge.gitPushTodoState(
+          config.gitRemoteUrl,
+          config.gitBranch,
+          stateJson,
+          settingsJson,
+        ),
+      );
+      pushQueueRef.current = run.catch(() => undefined);
+      return run;
+    },
+    [],
+  );
 
   // 切换数据目录失败时回滚设置文件中的 dataDir，避免后续读写落到异常目录
   const revertDataDir = useCallback(
@@ -432,12 +450,14 @@ function App() {
       }
 
       const stateJson = switched.stateJson ?? JSON.stringify(state);
+      const settingsJson = buildSyncSettingsJson(config);
       try {
-        const result = await pushState(config, stateJson);
+        const result = await pushState(config, stateJson, settingsJson);
         lastSyncedJsonRef.current = stateJson;
+        lastSyncedSettingsRef.current = settingsJson;
         setSettings(config);
         setSyncError(null);
-        return { error: null, message: result.updated ? "已推送到远端" : "远端数据已是最新" };
+        return { error: null, message: result.updated ? "已推送任务与配置" : "远端数据已是最新" };
       } catch (pushError: unknown) {
         setSettings(config);
         return { error: `推送失败：${errorMessage(pushError)}`, message: null };
@@ -467,9 +487,35 @@ function App() {
       }
 
       try {
-        const raw = await bridge.gitPullTodoState(config.gitRemoteUrl, config.gitBranch);
-        setSettings(config);
-        if (!raw) return { error: null, message: "远端仓库暂无任务数据，请先推送当前数据" };
+        const [raw, rawSettings] = await Promise.all([
+          bridge.gitPullTodoState(config.gitRemoteUrl, config.gitBranch),
+          bridge.gitPullAppSettings(config.gitRemoteUrl, config.gitBranch),
+        ]);
+
+        let mergedSettings = config;
+        if (rawSettings) {
+          try {
+            mergedSettings = mergeRemoteSettingsJson(rawSettings, config);
+          } catch (settingsError: unknown) {
+            setSettings(config);
+            return { error: errorMessage(settingsError), message: null };
+          }
+          try {
+            await bridge.saveAppSettings(JSON.stringify(mergedSettings));
+          } catch (saveError: unknown) {
+            setSettings(config);
+            return { error: `保存远端配置失败：${errorMessage(saveError)}`, message: null };
+          }
+        }
+
+        setSettings(mergedSettings);
+        lastSyncedSettingsRef.current = buildSyncSettingsJson(mergedSettings);
+        if (!raw) {
+          if (!rawSettings) {
+            return { error: null, message: "远端仓库暂无任务数据，请先推送当前数据" };
+          }
+          return { error: null, message: "已从远端恢复配置，远端暂无任务数据" };
+        }
 
         let next: TodoState | null = null;
         try {
@@ -486,7 +532,10 @@ function App() {
         setSelectedTaskId(null);
         setQuery("");
         setSyncError(null);
-        return { error: null, message: "已从远端恢复任务数据" };
+        return {
+          error: null,
+          message: rawSettings ? "已从远端恢复任务与配置" : "已从远端恢复任务数据",
+        };
       } catch (pullError: unknown) {
         setSettings(config);
         return { error: `拉取失败：${errorMessage(pullError)}`, message: null };
@@ -495,22 +544,27 @@ function App() {
     [replaceState, dismissUndo, settings.dataDir, syncDataDir],
   );
 
-  // 开启自动同步后，本地数据变化时延迟推送
+  // 开启自动同步后，本地任务或配置变化时延迟推送
   useEffect(() => {
     if (!state || !settingsReady) return;
     if (!settings.gitRemoteUrl || !settings.autoSync) return;
 
     const stateJson = JSON.stringify(state);
-    if (lastSyncedJsonRef.current === null) {
+    const settingsJson = buildSyncSettingsJson(settings);
+    if (lastSyncedJsonRef.current === null || lastSyncedSettingsRef.current === null) {
       lastSyncedJsonRef.current = stateJson;
+      lastSyncedSettingsRef.current = settingsJson;
       return;
     }
-    if (stateJson === lastSyncedJsonRef.current) return;
+    if (stateJson === lastSyncedJsonRef.current && settingsJson === lastSyncedSettingsRef.current) {
+      return;
+    }
 
     const timer = window.setTimeout(() => {
-      pushState(settings, stateJson)
+      pushState(settings, stateJson, settingsJson)
         .then(() => {
           lastSyncedJsonRef.current = stateJson;
+          lastSyncedSettingsRef.current = settingsJson;
           setSyncError(null);
         })
         .catch((pushError: unknown) => {
@@ -566,19 +620,39 @@ function App() {
   const hasThemeImage = settings.themeMode === "image" && settings.themeImage.length > 0;
   const hasCustomSolid = settings.themeMode === "solid" && settings.themeColor !== "default";
   const themed = hasThemeImage || hasCustomSolid;
+  const isDarkTheme = settings.themeMode === "solid" && settings.themeColor === DARK_THEME_COLOR_ID;
+  const scrimRatio = settings.themeImageScrim / 80;
+  const panelAlpha = 0.14 + scrimRatio * 0.68;
+  const panelAlphaStrong = Math.min(0.94, panelAlpha + 0.14);
+  const cardAlpha = 0.45 + scrimRatio * 0.45;
   const themeStyle = themed
     ? ({
         "--theme-bg": themeColor.value,
         "--theme-image": hasThemeImage ? `url("${settings.themeImage}")` : "none",
+        "--theme-scrim": String(settings.themeImageScrim / 100),
+        "--theme-panel-alpha": panelAlpha.toFixed(2),
+        "--theme-panel-alpha-strong": panelAlphaStrong.toFixed(2),
+        "--theme-panel-blur": `${(scrimRatio * 20).toFixed(1)}px`,
+        "--theme-card-alpha": cardAlpha.toFixed(2),
       } as CSSProperties)
     : undefined;
+  const fontBold = settings.fontBold === true;
+  const appStyle = {
+    ...(themeStyle ?? {}),
+    "--app-font-family": buildFontStack(settings.fontFamily),
+    "--font-scale": String(normalizeFontSize(settings.fontSize) / DEFAULT_FONT_SIZE),
+    "--font-weight-normal": fontBold ? "600" : "400",
+    "--font-weight-medium": fontBold ? "700" : "500",
+    "--font-weight-semibold": fontBold ? "800" : "600",
+    "--app-font-style": settings.fontItalic === true ? "italic" : "normal",
+  } as CSSProperties;
 
   return (
     <div
       className={`app-shell${compactMode ? " app-shell--compact" : ""}${
         themed ? " app-shell--themed" : ""
-      }${hasThemeImage ? " app-shell--image" : ""}`}
-      style={themeStyle}
+      }${hasThemeImage ? " app-shell--image" : ""}${isDarkTheme ? " app-shell--dark" : ""}`}
+      style={appStyle}
     >
       {!compactMode && (
         <Sidebar

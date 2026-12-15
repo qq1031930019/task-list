@@ -1,14 +1,23 @@
 import { useEffect, useRef, useState } from "react";
-import type { ChangeEvent, FormEvent } from "react";
+import type { ChangeEvent, FormEvent, KeyboardEvent as ReactKeyboardEvent } from "react";
 
 import { bridge } from "../bridge";
 import type { SystemInfo } from "../bridge";
 import {
   AVATAR_COLORS,
+  COMMON_FONT_FAMILIES,
+  DARK_THEME_COLOR_ID,
+  MAX_FONT_SIZE,
+  MAX_THEME_IMAGE_SCRIM,
+  MIN_FONT_SIZE,
   THEME_COLORS,
+  buildFontStack,
   getAvatarColor,
   getThemeColor,
+  normalizeFontSize,
   normalizeSettings,
+  pushThemeImageHistory,
+  sanitizeFontFamily,
   validateDataDir,
   validateGitConfig,
 } from "../settings";
@@ -16,13 +25,18 @@ import type { AppSettings, SettingsActionResult, ThemeMode } from "../settings";
 import { readThemeImageFile } from "../themeImage";
 import {
   CheckIcon,
+  ChevronDownIcon,
   ChevronLeftIcon,
   CloseIcon,
+  EyeIcon,
   FolderIcon,
   GitBranchIcon,
   ImageIcon,
   InfoIcon,
   PaletteIcon,
+  PlusIcon,
+  SearchIcon,
+  TrashIcon,
   UserIcon,
 } from "./icons";
 
@@ -47,7 +61,7 @@ const SECTION_META: Record<SettingsSection, { label: string; description: string
   },
   appearance: {
     label: "外观",
-    description: "选择纯色主题或自定义背景图片",
+    description: "设置主题背景、界面字体与字号",
   },
   git: {
     label: "Git 同步",
@@ -90,8 +104,27 @@ export function SettingsPage({
   const [themeMode, setThemeMode] = useState<ThemeMode>(settings.themeMode);
   const [themeColor, setThemeColor] = useState(settings.themeColor);
   const [themeImage, setThemeImage] = useState(settings.themeImage);
+  const [themeImageHistory, setThemeImageHistory] = useState<string[]>(
+    Array.isArray(settings.themeImageHistory) ? settings.themeImageHistory : [],
+  );
+  const [themeImageScrim, setThemeImageScrim] = useState(settings.themeImageScrim);
+  const [fontFamily, setFontFamily] = useState(() => sanitizeFontFamily(settings.fontFamily));
+  const [fontSize, setFontSize] = useState(() => normalizeFontSize(settings.fontSize));
+  const [fontBold, setFontBold] = useState(() => settings.fontBold === true);
+  const [fontItalic, setFontItalic] = useState(() => settings.fontItalic === true);
+  const [fontFilter, setFontFilter] = useState("");
+  const [fontDropdownOpen, setFontDropdownOpen] = useState(false);
+  const [fontActiveIndex, setFontActiveIndex] = useState(-1);
+  const [systemFonts, setSystemFonts] = useState<string[]>(() => [...COMMON_FONT_FAMILIES]);
+  const [fontsLoading, setFontsLoading] = useState(false);
+  const [fontsError, setFontsError] = useState(false);
   const [imageBusy, setImageBusy] = useState(false);
+  const [lightboxImage, setLightboxImage] = useState<string | null>(null);
   const imageInputRef = useRef<HTMLInputElement>(null);
+  const previewCloseRef = useRef<HTMLButtonElement>(null);
+  const fontInputRef = useRef<HTMLInputElement>(null);
+  const fontComboboxRef = useRef<HTMLDivElement>(null);
+  const fontMenuRef = useRef<HTMLDivElement>(null);
   const [busy, setBusy] = useState<BusyKind>(null);
   const [feedback, setFeedback] = useState<Feedback | null>(null);
   const [confirmPull, setConfirmPull] = useState(false);
@@ -111,6 +144,83 @@ export function SettingsPage({
       cancelled = true;
     };
   }, []);
+
+  // 进入外观设置时读取本机字体列表，失败时保留常用字体回退
+  useEffect(() => {
+    if (section !== "appearance") return;
+    let cancelled = false;
+    setFontsLoading(true);
+    setFontsError(false);
+    bridge
+      .listSystemFonts()
+      .then((list) => {
+        if (cancelled) return;
+        const families = Array.isArray(list)
+          ? list
+              .filter((item): item is string => typeof item === "string")
+              .map((item) => item.trim())
+              .filter((item) => item.length > 0)
+          : [];
+        if (families.length === 0) {
+          setFontsError(true);
+          return;
+        }
+        setSystemFonts(Array.from(new Set(families)));
+      })
+      .catch(() => {
+        if (!cancelled) setFontsError(true);
+      })
+      .finally(() => {
+        if (!cancelled) setFontsLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [section]);
+
+  useEffect(() => {
+    if (!lightboxImage) return;
+    const timer = window.setTimeout(() => previewCloseRef.current?.focus(), 30);
+    function handleKey(event: KeyboardEvent) {
+      if (event.key === "Escape") setLightboxImage(null);
+    }
+    document.addEventListener("keydown", handleKey);
+    return () => {
+      window.clearTimeout(timer);
+      document.removeEventListener("keydown", handleKey);
+    };
+  }, [lightboxImage]);
+
+  // 字体下拉展开时，点击页面其他区域关闭下拉
+  useEffect(() => {
+    if (!fontDropdownOpen) return;
+    function handlePointerDown(event: PointerEvent) {
+      if (!fontComboboxRef.current?.contains(event.target as Node)) {
+        setFontDropdownOpen(false);
+        setFontFilter("");
+        setFontActiveIndex(-1);
+      }
+    }
+    document.addEventListener("pointerdown", handlePointerDown);
+    return () => document.removeEventListener("pointerdown", handlePointerDown);
+  }, [fontDropdownOpen]);
+
+  // 键盘移动高亮项或重新打开列表时，确保高亮项滚动到可见区域
+  useEffect(() => {
+    if (!fontDropdownOpen || fontActiveIndex < 0) return;
+    const menu = fontMenuRef.current;
+    const active = menu?.querySelector<HTMLElement>(
+      `#theme-font-option-${fontActiveIndex}`,
+    );
+    if (!menu || !active) return;
+    const menuRect = menu.getBoundingClientRect();
+    const activeRect = active.getBoundingClientRect();
+    if (activeRect.top < menuRect.top) {
+      menu.scrollTop -= menuRect.top - activeRect.top;
+    } else if (activeRect.bottom > menuRect.bottom) {
+      menu.scrollTop += activeRect.bottom - menuRect.bottom;
+    }
+  }, [fontDropdownOpen, fontActiveIndex]);
 
   // 操作反馈以 Toast 展示，避免内联提示插入页面导致滚动位置跳动
   useEffect(() => {
@@ -135,6 +245,14 @@ export function SettingsPage({
     setThemeMode(settings.themeMode);
     setThemeColor(settings.themeColor);
     setThemeImage(settings.themeImage);
+    setThemeImageHistory(
+      Array.isArray(settings.themeImageHistory) ? settings.themeImageHistory : [],
+    );
+    setThemeImageScrim(settings.themeImageScrim);
+    setFontFamily(sanitizeFontFamily(settings.fontFamily));
+    setFontSize(normalizeFontSize(settings.fontSize));
+    setFontBold(settings.fontBold === true);
+    setFontItalic(settings.fontItalic === true);
   }, [settings]);
 
   const disabled = busy !== null;
@@ -143,6 +261,10 @@ export function SettingsPage({
   function selectSection(next: SettingsSection) {
     setConfirmPull(false);
     setFeedback(null);
+    setLightboxImage(null);
+    setFontDropdownOpen(false);
+    setFontFilter("");
+    setFontActiveIndex(-1);
     onSectionChange(next);
   }
 
@@ -159,6 +281,12 @@ export function SettingsPage({
       themeMode,
       themeColor,
       themeImage,
+      themeImageHistory,
+      themeImageScrim,
+      fontFamily,
+      fontSize,
+      fontBold,
+      fontItalic,
     });
   }
 
@@ -174,6 +302,12 @@ export function SettingsPage({
     setThemeMode(draft.themeMode);
     setThemeColor(draft.themeColor);
     setThemeImage(draft.themeImage);
+    setThemeImageHistory(draft.themeImageHistory);
+    setThemeImageScrim(draft.themeImageScrim);
+    setFontFamily(draft.fontFamily);
+    setFontSize(draft.fontSize);
+    setFontBold(draft.fontBold);
+    setFontItalic(draft.fontItalic);
   }
 
   function showFeedback(result: SettingsActionResult, fallback: string) {
@@ -254,7 +388,7 @@ export function SettingsPage({
     setFeedback(null);
     const result = await onPull(draft);
     setBusy(null);
-    applyDraft(draft);
+    // 拉取后由 settings 回写生效，不能用拉取前的 draft 覆盖远端配置
     showFeedback(result, "已从远端恢复任务数据");
   }
 
@@ -267,9 +401,19 @@ export function SettingsPage({
     setFeedback(null);
     try {
       const dataUrl = await readThemeImageFile(file);
+      setThemeImageHistory((prev) => {
+        const withOld =
+          themeImage && themeImage !== dataUrl
+            ? pushThemeImageHistory(prev, themeImage)
+            : prev;
+        return withOld.filter((item) => item !== dataUrl);
+      });
       setThemeImage(dataUrl);
       setThemeMode("image");
-      setFeedback({ kind: "success", text: "已选择背景图片，点击「保存设置」后生效" });
+      setFeedback({
+        kind: "success",
+        text: "已上传图片并设为背景，点击「保存设置」后生效",
+      });
     } catch (error) {
       setFeedback({
         kind: "error",
@@ -280,29 +424,125 @@ export function SettingsPage({
     }
   }
 
+  function selectBackgroundImage(image: string) {
+    if (image === themeImage) return;
+    setThemeImageHistory((prev) => {
+      const rest = prev.filter((item) => item !== image);
+      return themeImage ? pushThemeImageHistory(rest, themeImage) : rest;
+    });
+    setThemeImage(image);
+    setThemeMode("image");
+    setFeedback({ kind: "success", text: "已设为背景图片，点击「保存设置」后生效" });
+  }
+
+  function deleteImage(image: string) {
+    if (themeImage === image) {
+      setThemeImage("");
+    } else {
+      setThemeImageHistory((prev) => prev.filter((item) => item !== image));
+    }
+    if (lightboxImage === image) setLightboxImage(null);
+    setFeedback({ kind: "success", text: "已删除图片，点击「保存设置」后生效" });
+  }
+
   function renderAppearanceSection() {
     const color = getThemeColor(themeColor);
     const hasImage = themeImage.length > 0;
+    const uploadedImages = themeImage
+      ? [themeImage, ...themeImageHistory.filter((item) => item !== themeImage)]
+      : themeImageHistory;
     const previewImage = themeMode === "image" && hasImage ? themeImage : null;
+    const previewDark = themeMode === "solid" && themeColor === DARK_THEME_COLOR_ID;
     const previewStyle = previewImage
       ? {
-          backgroundImage: `linear-gradient(rgba(255, 255, 255, 0.12), rgba(255, 255, 255, 0.12)), url("${previewImage}")`,
+          backgroundImage: `linear-gradient(rgba(255, 255, 255, ${themeImageScrim / 100}), rgba(255, 255, 255, ${themeImageScrim / 100})), url("${previewImage}")`,
         }
       : { backgroundColor: color.value };
     const isDisabled = disabled || imageBusy;
+    const currentFont = sanitizeFontFamily(fontFamily);
+    const safeFontSize = normalizeFontSize(fontSize);
+    const fontNames = new Set<string>(systemFonts);
+    if (currentFont) fontNames.add(currentFont);
+    const fontOptionList = Array.from(fontNames).sort((a, b) =>
+      a.localeCompare(b, "zh-Hans-CN"),
+    );
+    const allFontOptions = [
+      { value: "", label: "系统默认" },
+      ...fontOptionList.map((name) => ({ value: name, label: name })),
+    ];
+    const normalizedFontFilter = fontFilter.trim().toLowerCase();
+    const filteredFontOptions = normalizedFontFilter
+      ? allFontOptions.filter((option) =>
+          option.label.toLowerCase().includes(normalizedFontFilter),
+        )
+      : allFontOptions;
+    const selectedOptionIndex = allFontOptions.findIndex(
+      (option) => option.value === currentFont,
+    );
+    const previewFontStack = buildFontStack(currentFont);
+
+    function openFontDropdown() {
+      setFontFilter("");
+      setFontDropdownOpen(true);
+      setFontActiveIndex(selectedOptionIndex >= 0 ? selectedOptionIndex : 0);
+    }
+
+    function closeFontDropdown() {
+      setFontDropdownOpen(false);
+      setFontFilter("");
+      setFontActiveIndex(-1);
+    }
+
+    function chooseFont(value: string) {
+      setFontFamily(value);
+      closeFontDropdown();
+    }
+
+    function handleFontInputKeyDown(event: ReactKeyboardEvent<HTMLInputElement>) {
+      if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+        event.preventDefault();
+        if (!fontDropdownOpen) {
+          openFontDropdown();
+          return;
+        }
+        const count = filteredFontOptions.length;
+        if (count === 0) return;
+        setFontActiveIndex((prev) => {
+          if (prev < 0) return event.key === "ArrowDown" ? 0 : count - 1;
+          return event.key === "ArrowDown"
+            ? (prev + 1) % count
+            : (prev - 1 + count) % count;
+        });
+      } else if (event.key === "Enter") {
+        if (!fontDropdownOpen) return;
+        event.preventDefault();
+        const option = filteredFontOptions[fontActiveIndex];
+        if (option) chooseFont(option.value);
+      } else if (event.key === "Escape") {
+        if (!fontDropdownOpen) return;
+        event.preventDefault();
+        closeFontDropdown();
+      } else if (event.key === "Tab") {
+        closeFontDropdown();
+      }
+    }
 
     return (
       <section className="settings-card" aria-labelledby="settings-appearance-title">
         <div className="settings-card__head">
           <div>
-            <h3 id="settings-appearance-title">主题外观</h3>
+            <h3 id="settings-appearance-title">主题与字体</h3>
             <p>
-              选择纯色背景或上传一张背景图片；背景图片会压缩后随设置保存在本地，不会同步到 Git 仓库。
+              选择纯色背景或上传一张背景图片，并设置界面字体、字号与文字样式；配置、主题与字体设置会随设置保存在本地，开启 Git 自动同步后会一并推送到仓库。
             </p>
           </div>
         </div>
 
-        <div className="theme-preview" style={previewStyle} aria-hidden="true">
+        <div
+          className={`theme-preview${previewDark ? " theme-preview--dark" : ""}`}
+          style={previewStyle}
+          aria-hidden="true"
+        >
           <div className="theme-preview__sidebar">
             <span className="theme-preview__avatar" />
             <span className="theme-preview__line theme-preview__line--short" />
@@ -403,14 +643,19 @@ export function SettingsPage({
                 })}
               </div>
               <p className="settings-hint">
-                选择「默认云灰」时保持应用原有界面；其他颜色与背景图片都会启用半透明毛玻璃面板。
+                选择「默认云灰」时保持应用原有界面；其他颜色与背景图片启用半透明毛玻璃面板，「暗夜黑」同时切换深色面板与浅色文字。
               </p>
             </fieldset>
           ) : (
             <div className="theme-image-field">
-              <span className="theme-image-field__label" id="theme-image-label">
-                背景图片
-              </span>
+              <div className="theme-library__head">
+                <span className="theme-image-field__label" id="theme-image-label">
+                  背景图片
+                </span>
+                {uploadedImages.length > 0 && (
+                  <span className="theme-library__count">{uploadedImages.length} 张</span>
+                )}
+              </div>
               <input
                 ref={imageInputRef}
                 type="file"
@@ -421,54 +666,369 @@ export function SettingsPage({
                 aria-labelledby="theme-image-label"
                 tabIndex={-1}
               />
-              {hasImage ? (
-                <div className="theme-image-preview">
-                  <img src={themeImage} alt="已选择的背景图片预览" />
-                  <div className="theme-image-preview__actions">
+              {uploadedImages.length === 0 ? (
+                <>
+                  <button
+                    type="button"
+                    className="theme-image-picker"
+                    onClick={() => imageInputRef.current?.click()}
+                    disabled={isDisabled}
+                  >
+                    <span className="theme-image-picker__icon" aria-hidden="true">
+                      <ImageIcon size={22} />
+                    </span>
+                    <span className="theme-image-picker__title">
+                      {imageBusy ? "正在处理图片…" : "上传背景图片"}
+                    </span>
+                    <span className="theme-image-picker__hint">
+                      支持 PNG、JPG、WebP、GIF，最大 10MB，自动压缩至 1920px 以内
+                    </span>
+                  </button>
+                  <p className="settings-hint">
+                    背景图片以「填充」方式铺满窗口；上传后可预览、设为背景或删除。
+                  </p>
+                </>
+              ) : (
+                <div className="theme-library">
+                  <div
+                    className="theme-library__grid"
+                    role="group"
+                    aria-label="已上传的背景图片"
+                  >
+                    {uploadedImages.map((image, index) => {
+                      const isCurrent = image === themeImage;
+                      return (
+                        <div
+                          key={`${index}-${image.length}-${image.slice(-16)}`}
+                          className={`theme-library__card${
+                            isCurrent ? " theme-library__card--current" : ""
+                          }`}
+                        >
+                          <div className="theme-library__media">
+                            <button
+                              type="button"
+                              className="theme-library__thumb"
+                              onClick={() => setLightboxImage(image)}
+                              disabled={isDisabled}
+                              aria-label={`预览背景图片 ${index + 1}`}
+                              title="点击预览图片"
+                            >
+                              <img src={image} alt="" />
+                              {isCurrent && (
+                                <span className="theme-library__badge">
+                                  <CheckIcon size={11} strokeWidth={2.6} />
+                                  当前背景
+                                </span>
+                              )}
+                              <span className="theme-library__zoom" aria-hidden="true">
+                                <EyeIcon size={12} />
+                              </span>
+                            </button>
+                            <div className="theme-library__actions">
+                              {isCurrent ? (
+                                <span className="theme-library__current">
+                                  <CheckIcon size={12} strokeWidth={2.6} />
+                                  使用中
+                                </span>
+                              ) : (
+                                <button
+                                  type="button"
+                                  className="btn btn--ghost btn--small theme-library__use"
+                                  onClick={() => selectBackgroundImage(image)}
+                                  disabled={isDisabled}
+                                >
+                                  设为背景
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                className="theme-library__delete"
+                                onClick={() => deleteImage(image)}
+                                disabled={isDisabled}
+                                aria-label={`删除背景图片 ${index + 1}`}
+                                title="删除图片"
+                              >
+                                <TrashIcon size={14} />
+                              </button>
+                            </div>
+                          </div>
+                        </div>
+                      );
+                    })}
                     <button
                       type="button"
-                      className="btn btn--ghost btn--small"
+                      className="theme-library__add"
                       onClick={() => imageInputRef.current?.click()}
                       disabled={isDisabled}
+                      aria-label="上传背景图片"
+                      title="上传图片"
                     >
-                      {imageBusy ? "处理中…" : "更换图片"}
-                    </button>
-                    <button
-                      type="button"
-                      className="btn btn--ghost btn--small"
-                      onClick={() => setThemeImage("")}
-                      disabled={isDisabled}
-                    >
-                      移除图片
+                      <span className="theme-library__add-icon" aria-hidden="true">
+                        <PlusIcon size={18} />
+                      </span>
+                      <span className="theme-library__add-title">
+                        {imageBusy ? "处理中…" : "上传图片"}
+                      </span>
+                      <span className="theme-library__add-hint">PNG / JPG / WebP</span>
                     </button>
                   </div>
+                  <p className="theme-library__hint">
+                    鼠标悬停图片显示「设为背景」与删除选项；点击图片可放大预览，末尾按钮继续上传。背景以「填充」方式铺满窗口，面板做毛玻璃虚化处理保证文字清晰可读。
+                  </p>
                 </div>
-              ) : (
-                <button
-                  type="button"
-                  className="theme-image-picker"
-                  onClick={() => imageInputRef.current?.click()}
-                  disabled={isDisabled}
-                >
-                  <span className="theme-image-picker__icon" aria-hidden="true">
-                    <ImageIcon size={22} />
-                  </span>
-                  <span className="theme-image-picker__title">
-                    {imageBusy ? "正在处理图片…" : "选择背景图片"}
-                  </span>
-                  <span className="theme-image-picker__hint">
-                    支持 PNG、JPG、WebP、GIF，最大 10MB，自动压缩至 1920px 以内
-                  </span>
-                </button>
               )}
-              <p className="settings-hint">
-                背景图片以「填充」方式铺满窗口；面板会做毛玻璃虚化处理，保证任务文字清晰可读。
-              </p>
+              {hasImage && (
+                <label className="theme-scrim-field">
+                  <span className="theme-scrim-field__head">
+                    <span>透明度</span>
+                    <output>{themeImageScrim}%</output>
+                  </span>
+                  <input
+                    type="range"
+                    min={0}
+                    max={MAX_THEME_IMAGE_SCRIM}
+                    step={5}
+                    value={themeImageScrim}
+                    onChange={(event) => setThemeImageScrim(Number(event.currentTarget.value))}
+                    disabled={isDisabled}
+                  />
+                  <span className="theme-scrim-field__hint">
+                    数值越高背景图越淡、文字越清晰；拉到最低时面板接近全透明，背景图片完全透出。
+                  </span>
+                </label>
+              )}
             </div>
           )}
 
+          <fieldset className="theme-font-group">
+            <legend>字体与字号</legend>
+            <div className="theme-font-grid">
+              <div className="theme-font-field">
+                <label className="theme-font-field__label" htmlFor="theme-font-select">
+                  字体
+                </label>
+                <div
+                  className="theme-font-combobox"
+                  ref={fontComboboxRef}
+                  onBlur={(event) => {
+                    if (!event.currentTarget.contains(event.relatedTarget as Node | null)) {
+                      closeFontDropdown();
+                    }
+                  }}
+                >
+                  <div
+                    className={`theme-font-combobox__control${
+                      fontDropdownOpen ? " theme-font-combobox__control--open" : ""
+                    }${isDisabled ? " theme-font-combobox__control--disabled" : ""}`}
+                  >
+                    <SearchIcon size={15} className="theme-font-combobox__search" />
+                    <input
+                      ref={fontInputRef}
+                      id="theme-font-select"
+                      type="text"
+                      className="theme-font-combobox__input"
+                      role="combobox"
+                      aria-label="字体"
+                      aria-expanded={fontDropdownOpen}
+                      aria-controls={fontDropdownOpen ? "theme-font-listbox" : undefined}
+                      aria-autocomplete="list"
+                      aria-haspopup="listbox"
+                      aria-activedescendant={
+                        fontDropdownOpen && fontActiveIndex >= 0
+                          ? `theme-font-option-${fontActiveIndex}`
+                          : undefined
+                      }
+                      value={fontDropdownOpen ? fontFilter : currentFont}
+                      placeholder={fontDropdownOpen ? "输入字体名称筛选…" : "系统默认"}
+                      onChange={(event) => {
+                        const value = event.currentTarget.value;
+                        setFontFilter(value);
+                        setFontDropdownOpen(true);
+                        const query = value.trim().toLowerCase();
+                        const nextOptions = query
+                          ? allFontOptions.filter((option) =>
+                              option.label.toLowerCase().includes(query),
+                            )
+                          : allFontOptions;
+                        setFontActiveIndex(nextOptions.length > 0 ? 0 : -1);
+                      }}
+                      onFocus={() => {
+                        if (!fontDropdownOpen) openFontDropdown();
+                      }}
+                      onClick={() => {
+                        if (!fontDropdownOpen) openFontDropdown();
+                      }}
+                      onKeyDown={handleFontInputKeyDown}
+                      autoComplete="off"
+                      spellCheck={false}
+                      disabled={isDisabled}
+                    />
+                    {fontDropdownOpen && fontFilter.length > 0 && (
+                      <button
+                        type="button"
+                        className="theme-font-combobox__clear"
+                        onMouseDown={(event) => event.preventDefault()}
+                        onClick={() => {
+                          setFontFilter("");
+                          setFontActiveIndex(0);
+                          fontInputRef.current?.focus();
+                        }}
+                        disabled={isDisabled}
+                        aria-label="清空字体筛选"
+                        title="清空筛选"
+                      >
+                        <CloseIcon size={13} />
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className={`theme-font-combobox__toggle${
+                        fontDropdownOpen ? " theme-font-combobox__toggle--open" : ""
+                      }`}
+                      tabIndex={-1}
+                      onMouseDown={(event) => event.preventDefault()}
+                      onClick={() => {
+                        if (fontDropdownOpen) {
+                          closeFontDropdown();
+                        } else {
+                          openFontDropdown();
+                          fontInputRef.current?.focus();
+                        }
+                      }}
+                      disabled={isDisabled}
+                      aria-label={fontDropdownOpen ? "收起字体列表" : "展开字体列表"}
+                      title={fontDropdownOpen ? "收起字体列表" : "展开字体列表"}
+                    >
+                      <ChevronDownIcon size={16} />
+                    </button>
+                  </div>
+                  {fontDropdownOpen && (
+                    <div
+                      ref={fontMenuRef}
+                      id="theme-font-listbox"
+                      className="theme-font-combobox__menu"
+                      role="listbox"
+                      aria-label="字体列表"
+                    >
+                      {filteredFontOptions.length === 0 ? (
+                        <div className="theme-font-combobox__empty" role="status">
+                          没有匹配的字体，试试其他关键词
+                        </div>
+                      ) : (
+                        filteredFontOptions.map((option, index) => {
+                          const selected = option.value === currentFont;
+                          const active = index === fontActiveIndex;
+                          return (
+                            <div
+                              key={option.value || "__system_default__"}
+                              id={`theme-font-option-${index}`}
+                              role="option"
+                              aria-selected={selected}
+                              className={`theme-font-combobox__option${
+                                active ? " theme-font-combobox__option--active" : ""
+                              }${selected ? " theme-font-combobox__option--selected" : ""}`}
+                              onMouseDown={(event) => event.preventDefault()}
+                              onMouseEnter={() => setFontActiveIndex(index)}
+                              onClick={() => chooseFont(option.value)}
+                            >
+                              <span className="theme-font-combobox__option-name">
+                                {option.label}
+                              </span>
+                              {selected && <CheckIcon size={14} strokeWidth={2.6} />}
+                            </div>
+                          );
+                        })
+                      )}
+                    </div>
+                  )}
+                </div>
+              </div>
+              <label className="theme-font-field theme-font-field--size">
+                <span className="theme-font-field__head">
+                  <span className="theme-font-field__label">字号</span>
+                  <output>{safeFontSize}px</output>
+                </span>
+                <input
+                  type="range"
+                  min={MIN_FONT_SIZE}
+                  max={MAX_FONT_SIZE}
+                  step={1}
+                  value={safeFontSize}
+                  onChange={(event) => setFontSize(normalizeFontSize(Number(event.currentTarget.value)))}
+                  disabled={isDisabled}
+                />
+              </label>
+            </div>
+            <div className="theme-font-style">
+              <div
+                className="theme-font-style__toggles"
+                role="group"
+                aria-label="文字样式"
+              >
+                <button
+                  type="button"
+                  className={`theme-font-toggle${fontBold ? " theme-font-toggle--active" : ""}`}
+                  aria-pressed={fontBold}
+                  aria-label="加粗"
+                  onClick={() => setFontBold((value) => !value)}
+                  disabled={isDisabled}
+                  title="切换界面文字加粗"
+                >
+                  <span className="theme-font-toggle__glyph theme-font-toggle__glyph--bold" aria-hidden="true">
+                    B
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  className={`theme-font-toggle${fontItalic ? " theme-font-toggle--active" : ""}`}
+                  aria-pressed={fontItalic}
+                  aria-label="倾斜"
+                  onClick={() => setFontItalic((value) => !value)}
+                  disabled={isDisabled}
+                  title="切换界面文字倾斜"
+                >
+                  <span className="theme-font-toggle__glyph theme-font-toggle__glyph--italic" aria-hidden="true">
+                    I
+                  </span>
+                </button>
+              </div>
+            </div>
+            <div className="theme-font-preview" aria-hidden="true">
+              <span
+                className="theme-font-preview__sample"
+                style={{
+                  fontFamily: previewFontStack,
+                  fontSize: safeFontSize,
+                  fontWeight: fontBold ? 700 : 600,
+                  fontStyle: fontItalic ? "italic" : "normal",
+                }}
+              >
+                任务清单 Aa 123
+              </span>
+              <span
+                className="theme-font-preview__meta"
+                style={{
+                  fontFamily: previewFontStack,
+                  fontSize: Math.max(MIN_FONT_SIZE, safeFontSize - 2),
+                  fontWeight: fontBold ? 600 : 400,
+                  fontStyle: fontItalic ? "italic" : "normal",
+                }}
+              >
+                今天要完成的三件事，清晰易读。
+              </span>
+            </div>
+            <p className="settings-hint">
+              {fontsLoading
+                ? "正在读取本地字体列表…"
+                : fontsError
+                  ? `未能读取本地字体，已显示常用字体（${systemFonts.length} 个）。`
+                  : `已读取 ${systemFonts.length} 个本地字体，点击字体输入框可直接输入关键词筛选，或选择「系统默认」沿用应用字体。`}
+              字号范围 {MIN_FONT_SIZE}–{MAX_FONT_SIZE}px，可切换加粗与倾斜；修改后点击「保存设置」生效。
+            </p>
+          </fieldset>
+
           <div className="settings-form__footer">
-            <span className="settings-form__note">主题修改随「保存设置」一起生效</span>
+            <span className="settings-form__note">主题、字体、字号与文字样式修改随「保存设置」一起生效</span>
             <button type="submit" className="btn btn--primary" disabled={isDisabled}>
               {busy === "save" ? "保存中…" : "保存设置"}
             </button>
@@ -596,7 +1156,7 @@ export function SettingsPage({
           <div className="settings-card__head">
             <div>
               <h3 id="settings-git-title">远端仓库</h3>
-              <p>任务数据会保存为仓库中的 todo-state.json，使用本机 Git 凭据访问。</p>
+              <p>任务数据保存为仓库中的 todo-state.json，本地配置保存为 settings.json，使用本机 Git 凭据访问。</p>
             </div>
             <div className="settings-toggle">
               <span id="auto-sync-label">自动同步</span>
@@ -662,7 +1222,7 @@ export function SettingsPage({
           <div className="settings-card__head">
             <div>
               <h3 id="settings-sync-title">同步操作</h3>
-              <p>首次连接请推送当前数据；在其他设备上可从远端拉取恢复。</p>
+              <p>首次连接请推送当前任务与配置；在其他设备上可从远端拉取恢复。</p>
             </div>
           </div>
 
@@ -707,7 +1267,7 @@ export function SettingsPage({
             )}
           </div>
           <p className="settings-hint">
-            拉取会用远端数据覆盖本机任务；推送与拉取会一并保存当前填写的仓库配置。
+            推送会一并提交任务数据与本地配置（个人资料、外观主题、字体、字号与文字样式等，不含数据目录、自动同步开关与仓库设置）；拉取会用远端任务覆盖本机任务并恢复远端配置，同时保留本机数据目录、自动同步开关与仓库设置。
           </p>
         </section>
       </>
@@ -896,6 +1456,54 @@ export function SettingsPage({
           </div>
         </div>
       </div>
+
+      {lightboxImage && (
+        <div
+          className="dialog-backdrop theme-lightbox-backdrop"
+          onMouseDown={(event) => {
+            if (event.target === event.currentTarget) setLightboxImage(null);
+          }}
+        >
+          <div
+            className="theme-lightbox"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="theme-lightbox-title"
+          >
+            <div className="theme-lightbox__head">
+              <h2 id="theme-lightbox-title">背景图片预览</h2>
+              <button
+                ref={previewCloseRef}
+                type="button"
+                className="theme-lightbox__close"
+                onClick={() => setLightboxImage(null)}
+                aria-label="关闭图片预览"
+                title="关闭"
+              >
+                <CloseIcon size={18} />
+              </button>
+            </div>
+            <div className="theme-lightbox__image-wrap">
+              <img className="theme-lightbox__image" src={lightboxImage} alt="背景图片预览大图" />
+            </div>
+            <div className="theme-lightbox__foot">
+              <span>按 Esc 或点击空白处关闭</span>
+              {lightboxImage !== themeImage && (
+                <button
+                  type="button"
+                  className="btn btn--primary btn--small"
+                  onClick={() => {
+                    selectBackgroundImage(lightboxImage);
+                    setLightboxImage(null);
+                  }}
+                >
+                  设为背景
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
 
       {feedback && (
         <div className="toast-region">

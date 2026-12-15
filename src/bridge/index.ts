@@ -65,10 +65,13 @@ export const bridge = {
   loadAppSettings: () => callCommand("load_app_settings", undefined),
   saveAppSettings: (settingsJson: string) =>
     callCommand("save_app_settings", { settingsJson }),
+  listSystemFonts: () => callCommand("list_system_fonts", undefined),
   gitPullTodoState: (remoteUrl: string, branch: string) =>
     callCommand("git_pull_todo_state", { remoteUrl, branch }),
-  gitPushTodoState: (remoteUrl: string, branch: string, stateJson: string) =>
-    callCommand("git_push_todo_state", { remoteUrl, branch, stateJson }),
+  gitPullAppSettings: (remoteUrl: string, branch: string) =>
+    callCommand("git_pull_app_settings", { remoteUrl, branch }),
+  gitPushTodoState: (remoteUrl: string, branch: string, stateJson: string, settingsJson: string | null) =>
+    callCommand("git_push_todo_state", { remoteUrl, branch, stateJson, settingsJson }),
   onTick,
   onOpenSettings,
 } as const;

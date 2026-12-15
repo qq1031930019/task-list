@@ -43,8 +43,9 @@ export interface ThemeColorOption {
 }
 
 const DEFAULT_THEME_COLOR: ThemeColorOption = { id: "default", label: "默认云灰", value: "#f4f6f9" };
+export const DARK_THEME_COLOR_ID = "dark";
 
-/** 主题纯色色板：柔和色调在白色毛玻璃面板下仍保持文字高对比度 */
+/** 主题纯色色板：柔和色调在白色毛玻璃面板下仍保持文字高对比度；dark 会启用深色面板与深色文字令牌 */
 export const THEME_COLORS: ThemeColorOption[] = [
   DEFAULT_THEME_COLOR,
   { id: "sky", label: "晴空蓝", value: "#dbeafe" },
@@ -55,11 +56,21 @@ export const THEME_COLORS: ThemeColorOption[] = [
   { id: "lemon", label: "柠檬黄", value: "#fdf3d1" },
   { id: "mist", label: "雾霾蓝", value: "#dde6f2" },
   { id: "navy", label: "墨海蓝", value: "#1d3557" },
+  { id: DARK_THEME_COLOR_ID, label: "暗夜黑（Dark）", value: "#0b1220" },
 ];
 
 /** 背景图片以 base64 Data URL 形式随设置保存，限制大小避免设置文件膨胀 */
 export const MAX_THEME_IMAGE_LENGTH = 4_000_000;
 const THEME_IMAGE_PATTERN = /^data:image\/(?:png|jpeg|webp);base64,[A-Za-z0-9+/]+=*$/;
+
+/** 背景图片透明度（百分比 0-80）：白色半透明蒙层，越高图片越透明、文字越清晰 */
+export const DEFAULT_THEME_IMAGE_SCRIM = 40;
+export const MAX_THEME_IMAGE_SCRIM = 80;
+
+function normalizeThemeImageScrim(value: unknown): number {
+  if (typeof value !== "number" || !Number.isFinite(value)) return DEFAULT_THEME_IMAGE_SCRIM;
+  return Math.min(MAX_THEME_IMAGE_SCRIM, Math.max(0, Math.round(value)));
+}
 
 export function getThemeColor(id: string): ThemeColorOption {
   return THEME_COLORS.find((item) => item.id === id) ?? DEFAULT_THEME_COLOR;
@@ -69,6 +80,85 @@ export function sanitizeThemeImage(value: unknown): string {
   if (typeof value !== "string") return "";
   if (value.length > MAX_THEME_IMAGE_LENGTH) return "";
   return THEME_IMAGE_PATTERN.test(value) ? value : "";
+}
+
+/** 历史背景图片最多保留张数与总字符上限，避免设置文件膨胀 */
+export const MAX_THEME_IMAGE_HISTORY = 6;
+const MAX_THEME_IMAGE_HISTORY_TOTAL = 10_000_000;
+
+export function sanitizeThemeImageHistory(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  const result: string[] = [];
+  let totalLength = 0;
+  for (const item of value) {
+    const image = sanitizeThemeImage(item);
+    if (!image || result.includes(image)) continue;
+    if (totalLength + image.length > MAX_THEME_IMAGE_HISTORY_TOTAL) continue;
+    result.push(image);
+    totalLength += image.length;
+    if (result.length >= MAX_THEME_IMAGE_HISTORY) break;
+  }
+  return result;
+}
+
+/** 应用默认字体栈（系统默认 / 跨平台回退） */
+export const SYSTEM_FONT_STACK =
+  '"Segoe UI", "Segoe UI Variable", "SF Pro Text", -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", system-ui, sans-serif';
+
+/** 常用字体回退列表：本地字体读取失败时展示（浏览器预览也使用该列表） */
+export const COMMON_FONT_FAMILIES: string[] = [
+  "PingFang SC",
+  "Hiragino Sans GB",
+  "Heiti SC",
+  "Songti SC",
+  "STKaiti",
+  "Microsoft YaHei",
+  "SimSun",
+  "SimHei",
+  "Noto Sans CJK SC",
+  "Noto Serif CJK SC",
+  "Segoe UI",
+  "Arial",
+  "Times New Roman",
+  "Georgia",
+  "Menlo",
+  "Consolas",
+  "Courier New",
+];
+
+/** 界面字号范围（px），默认值与 :root 基础字号保持一致 */
+export const DEFAULT_FONT_SIZE = 14;
+export const MIN_FONT_SIZE = 12;
+export const MAX_FONT_SIZE = 18;
+
+/** 字体名称白名单：仅允许字母、数字（含中文）、空格与常见符号，避免注入 CSS */
+export function sanitizeFontFamily(value: unknown): string {
+  if (typeof value !== "string") return "";
+  const cleaned = value
+    .replace(/[^\p{L}\p{N}\s._+-]/gu, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  return clampText(cleaned, 80);
+}
+
+export function normalizeFontSize(value: unknown): number {
+  if (typeof value !== "number" || !Number.isFinite(value)) return DEFAULT_FONT_SIZE;
+  return Math.min(MAX_FONT_SIZE, Math.max(MIN_FONT_SIZE, Math.round(value)));
+}
+
+/** 根据已保存的字体名生成 CSS font-family 值，空值时使用默认字体栈 */
+export function buildFontStack(fontFamily: string): string {
+  const family = sanitizeFontFamily(fontFamily);
+  if (!family) return SYSTEM_FONT_STACK;
+  return `"${family}", ${SYSTEM_FONT_STACK}`;
+}
+
+/** 将一张图片压入历史头部并去重，用于“更换/还原/移除”时保留旧图 */
+export function pushThemeImageHistory(history: string[], image: string): string[] {
+  const validImage = sanitizeThemeImage(image);
+  const rest = sanitizeThemeImageHistory(history).filter((item) => item !== validImage);
+  if (!validImage) return rest;
+  return sanitizeThemeImageHistory([validImage, ...rest]);
 }
 
 export interface AppSettings extends ProfileSettings {
@@ -83,6 +173,18 @@ export interface AppSettings extends ProfileSettings {
   themeColor: string;
   /** 背景图片 Data URL；空字符串表示未设置 */
   themeImage: string;
+  /** 历史背景图片 Data URL 列表（最新在前，不包含当前图片） */
+  themeImageHistory: string[];
+  /** 背景图片透明度（百分比 0-80） */
+  themeImageScrim: number;
+  /** 界面字体名；空字符串表示系统默认字体 */
+  fontFamily: string;
+  /** 界面字号（px，12-18） */
+  fontSize: number;
+  /** 界面文字是否全局加粗 */
+  fontBold: boolean;
+  /** 界面文字是否全局倾斜 */
+  fontItalic: boolean;
 }
 
 export const DEFAULT_SETTINGS: AppSettings = {
@@ -97,6 +199,12 @@ export const DEFAULT_SETTINGS: AppSettings = {
   themeMode: "solid",
   themeColor: DEFAULT_THEME_COLOR.id,
   themeImage: "",
+  themeImageHistory: [],
+  themeImageScrim: DEFAULT_THEME_IMAGE_SCRIM,
+  fontFamily: "",
+  fontSize: DEFAULT_FONT_SIZE,
+  fontBold: false,
+  fontItalic: false,
 };
 
 export interface SettingsActionResult {
@@ -129,6 +237,7 @@ export function sanitizeSettings(raw: unknown): AppSettings {
     typeof raw.displayName === "string"
       ? clampText(raw.displayName, 24) || DEFAULT_SETTINGS.displayName
       : DEFAULT_SETTINGS.displayName;
+  const themeImage = sanitizeThemeImage(raw.themeImage);
   return {
     gitRemoteUrl: typeof raw.gitRemoteUrl === "string" ? raw.gitRemoteUrl.trim() : "",
     gitBranch: branch || "main",
@@ -149,7 +258,15 @@ export function sanitizeSettings(raw: unknown): AppSettings {
     dataDir: typeof raw.dataDir === "string" ? raw.dataDir.trim() : "",
     themeMode: raw.themeMode === "image" ? "image" : "solid",
     themeColor: normalizeThemeColorId(raw.themeColor),
-    themeImage: sanitizeThemeImage(raw.themeImage),
+    themeImage,
+    themeImageHistory: sanitizeThemeImageHistory(raw.themeImageHistory).filter(
+      (item) => item !== themeImage,
+    ),
+    themeImageScrim: normalizeThemeImageScrim(raw.themeImageScrim),
+    fontFamily: sanitizeFontFamily(raw.fontFamily),
+    fontSize: normalizeFontSize(raw.fontSize),
+    fontBold: raw.fontBold === true,
+    fontItalic: raw.fontItalic === true,
   };
 }
 
@@ -161,6 +278,7 @@ function normalizeThemeColorId(value: unknown): string {
 
 export function normalizeSettings(input: AppSettings): AppSettings {
   const displayName = clampText(input.displayName, 24) || DEFAULT_SETTINGS.displayName;
+  const themeImage = sanitizeThemeImage(input.themeImage);
   return {
     gitRemoteUrl: input.gitRemoteUrl.trim(),
     gitBranch: input.gitBranch.trim() || "main",
@@ -172,8 +290,57 @@ export function normalizeSettings(input: AppSettings): AppSettings {
     dataDir: input.dataDir.trim(),
     themeMode: input.themeMode === "image" ? "image" : "solid",
     themeColor: normalizeThemeColorId(input.themeColor),
-    themeImage: sanitizeThemeImage(input.themeImage),
+    themeImage,
+    themeImageHistory: sanitizeThemeImageHistory(input.themeImageHistory).filter(
+      (item) => item !== themeImage,
+    ),
+    themeImageScrim: normalizeThemeImageScrim(input.themeImageScrim),
+    fontFamily: sanitizeFontFamily(input.fontFamily),
+    fontSize: normalizeFontSize(input.fontSize),
+    fontBold: input.fontBold === true,
+    fontItalic: input.fontItalic === true,
   };
+}
+
+/** 序列化需要同步到 Git 的本地配置（不含设备相关的仓库地址、分支、数据目录与自动同步开关） */
+export function buildSyncSettingsJson(settings: AppSettings): string {
+  const config = normalizeSettings(settings);
+  return JSON.stringify({
+    displayName: config.displayName,
+    subtitle: config.subtitle,
+    avatarText: config.avatarText,
+    avatarColor: config.avatarColor,
+    themeMode: config.themeMode,
+    themeColor: config.themeColor,
+    themeImage: config.themeImage,
+    themeImageHistory: config.themeImageHistory,
+    themeImageScrim: config.themeImageScrim,
+    fontFamily: config.fontFamily,
+    fontSize: config.fontSize,
+    fontBold: config.fontBold,
+    fontItalic: config.fontItalic,
+  });
+}
+
+/** 合并远端配置与本机连接配置：保留本机仓库地址、分支、数据目录与自动同步开关 */
+export function mergeRemoteSettingsJson(raw: string, local: AppSettings): AppSettings {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new Error("远端配置数据格式无法识别");
+  }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    throw new Error("远端配置数据格式无法识别");
+  }
+  const remote = sanitizeSettings(parsed);
+  return normalizeSettings({
+    ...remote,
+    gitRemoteUrl: local.gitRemoteUrl,
+    gitBranch: local.gitBranch,
+    dataDir: local.dataDir,
+    autoSync: local.autoSync,
+  });
 }
 
 export function validateDataDir(dataDir: string): string | null {
