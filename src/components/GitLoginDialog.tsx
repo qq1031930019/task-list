@@ -128,7 +128,7 @@ export function GitLoginDialog({
         </label>
 
         <p className="dialog__hint">
-          凭证会通过系统 Git 凭证管理器保存在本机；使用 GitHub、GitLab
+          凭证仅保存在本机应用本地数据中，不会写入 Git 配置文件；连接 GitHub、GitLab
           等平台时，建议将个人访问令牌（PAT）填写为密码。
         </p>
 

@@ -63,6 +63,21 @@ export const THEME_COLORS: ThemeColorOption[] = [
 export const MAX_THEME_IMAGE_LENGTH = 4_000_000;
 const THEME_IMAGE_PATTERN = /^data:image\/(?:png|jpeg|webp);base64,[A-Za-z0-9+/]+=*$/;
 
+/** 定时检查远端 Git 变更的间隔范围（分钟） */
+export const DEFAULT_SYNC_INTERVAL_MINUTES = 5;
+export const MIN_SYNC_INTERVAL_MINUTES = 1;
+export const MAX_SYNC_INTERVAL_MINUTES = 1440;
+
+export function normalizeSyncIntervalMinutes(value: unknown): number {
+  if (typeof value !== "number" || !Number.isFinite(value)) {
+    return DEFAULT_SYNC_INTERVAL_MINUTES;
+  }
+  return Math.min(
+    MAX_SYNC_INTERVAL_MINUTES,
+    Math.max(MIN_SYNC_INTERVAL_MINUTES, Math.round(value)),
+  );
+}
+
 /** 背景图片透明度（百分比 0-80）：白色半透明蒙层，越高图片越透明、文字越清晰 */
 export const DEFAULT_THEME_IMAGE_SCRIM = 40;
 export const MAX_THEME_IMAGE_SCRIM = 80;
@@ -165,6 +180,8 @@ export interface AppSettings extends ProfileSettings {
   gitRemoteUrl: string;
   gitBranch: string;
   autoSync: boolean;
+  /** 定时检查远端 Git 变更的间隔（分钟） */
+  syncIntervalMinutes: number;
   /** 任务数据本地目录；空字符串表示使用应用默认数据目录 */
   dataDir: string;
   /** 主题模式：纯色背景或背景图片 */
@@ -191,6 +208,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   gitRemoteUrl: "",
   gitBranch: "main",
   autoSync: true,
+  syncIntervalMinutes: DEFAULT_SYNC_INTERVAL_MINUTES,
   displayName: "我的待办",
   subtitle: "To Do 风格任务清单",
   avatarText: "我",
@@ -242,6 +260,7 @@ export function sanitizeSettings(raw: unknown): AppSettings {
     gitRemoteUrl: typeof raw.gitRemoteUrl === "string" ? raw.gitRemoteUrl.trim() : "",
     gitBranch: branch || "main",
     autoSync: raw.autoSync !== false,
+    syncIntervalMinutes: normalizeSyncIntervalMinutes(raw.syncIntervalMinutes),
     displayName,
     subtitle:
       typeof raw.subtitle === "string"
@@ -283,6 +302,7 @@ export function normalizeSettings(input: AppSettings): AppSettings {
     gitRemoteUrl: input.gitRemoteUrl.trim(),
     gitBranch: input.gitBranch.trim() || "main",
     autoSync: input.autoSync,
+    syncIntervalMinutes: normalizeSyncIntervalMinutes(input.syncIntervalMinutes),
     displayName,
     subtitle: clampText(input.subtitle, 40),
     avatarText: normalizeAvatarText(input.avatarText, displayName),
@@ -302,7 +322,7 @@ export function normalizeSettings(input: AppSettings): AppSettings {
   };
 }
 
-/** 序列化需要同步到 Git 的本地配置（不含设备相关的仓库地址、分支、数据目录与自动同步开关） */
+/** 序列化需要同步到 Git 的本地配置（不含设备相关的仓库地址、分支、数据目录、自动同步开关与同步间隔） */
 export function buildSyncSettingsJson(settings: AppSettings): string {
   const config = normalizeSettings(settings);
   return JSON.stringify({
@@ -322,7 +342,7 @@ export function buildSyncSettingsJson(settings: AppSettings): string {
   });
 }
 
-/** 合并远端配置与本机连接配置：保留本机仓库地址、分支、数据目录与自动同步开关 */
+/** 合并远端配置与本机连接配置：保留本机仓库地址、分支、数据目录、自动同步开关与同步间隔 */
 export function mergeRemoteSettingsJson(raw: string, local: AppSettings): AppSettings {
   let parsed: unknown;
   try {
@@ -340,6 +360,7 @@ export function mergeRemoteSettingsJson(raw: string, local: AppSettings): AppSet
     gitBranch: local.gitBranch,
     dataDir: local.dataDir,
     autoSync: local.autoSync,
+    syncIntervalMinutes: local.syncIntervalMinutes,
   });
 }
 
@@ -350,6 +371,23 @@ export function validateDataDir(dataDir: string): string | null {
   const absolute = dir.startsWith("/") || /^[A-Za-z]:[\\/]/.test(dir);
   if (!absolute) {
     return "数据目录请填写绝对路径，例如 /Users/you/Documents/task-list-data";
+  }
+  return null;
+}
+
+/** 校验设置页输入的同步间隔（分钟），空值或越界返回提示文案 */
+export function validateSyncIntervalInput(value: string): string | null {
+  const trimmed = value.trim();
+  if (!/^\d+$/.test(trimmed)) {
+    return `同步时间间隔请填写 ${MIN_SYNC_INTERVAL_MINUTES}–${MAX_SYNC_INTERVAL_MINUTES} 之间的整数（分钟）`;
+  }
+  const minutes = Number(trimmed);
+  if (
+    !Number.isFinite(minutes) ||
+    minutes < MIN_SYNC_INTERVAL_MINUTES ||
+    minutes > MAX_SYNC_INTERVAL_MINUTES
+  ) {
+    return `同步时间间隔需在 ${MIN_SYNC_INTERVAL_MINUTES}–${MAX_SYNC_INTERVAL_MINUTES} 分钟之间`;
   }
   return null;
 }

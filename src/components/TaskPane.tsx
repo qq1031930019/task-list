@@ -95,8 +95,11 @@ export interface TeamView {
   syncing: boolean;
   lastSyncedAt: number | null;
   error: string | null;
+  /** 生效的同步间隔（分钟） */
+  syncIntervalMinutes: number;
   onPull: () => void;
   onPush: () => void;
+  onConfigureSyncInterval: () => void;
 }
 
 function formatRemoteLabel(remoteUrl: string): string {
@@ -418,6 +421,15 @@ export function TaskPane({
             <span className="team-sync-bar__status-text">{syncStatusText(teamView)}</span>
           </span>
           <div className="team-sync-bar__actions">
+            <button
+              type="button"
+              className="btn btn--ghost btn--small"
+              onClick={teamView.onConfigureSyncInterval}
+              title="配置团队同步时间间隔"
+              aria-label={`配置团队同步时间间隔，当前每 ${teamView.syncIntervalMinutes} 分钟`}
+            >
+              间隔 {teamView.syncIntervalMinutes} 分钟
+            </button>
             <button
               type="button"
               className="btn btn--ghost btn--small"

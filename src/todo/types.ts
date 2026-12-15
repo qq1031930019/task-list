@@ -41,6 +41,8 @@ export interface TeamConfig {
   branch: string;
   /** 所属团队分组 id；未设置表示未分组 */
   groupId?: string;
+  /** 该团队清单独立的定时检查间隔（分钟）；未设置时跟随全局同步间隔 */
+  syncIntervalMinutes?: number;
 }
 
 export interface TodoList {

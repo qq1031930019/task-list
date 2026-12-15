@@ -7,19 +7,24 @@ import {
   AVATAR_COLORS,
   COMMON_FONT_FAMILIES,
   DARK_THEME_COLOR_ID,
+  DEFAULT_SYNC_INTERVAL_MINUTES,
   MAX_FONT_SIZE,
+  MAX_SYNC_INTERVAL_MINUTES,
   MAX_THEME_IMAGE_SCRIM,
   MIN_FONT_SIZE,
+  MIN_SYNC_INTERVAL_MINUTES,
   THEME_COLORS,
   buildFontStack,
   getAvatarColor,
   getThemeColor,
   normalizeFontSize,
   normalizeSettings,
+  normalizeSyncIntervalMinutes,
   pushThemeImageHistory,
   sanitizeFontFamily,
   validateDataDir,
   validateGitConfig,
+  validateSyncIntervalInput,
 } from "../settings";
 import type { AppSettings, SettingsActionResult, ThemeMode } from "../settings";
 import { readThemeImageFile } from "../themeImage";
@@ -107,6 +112,9 @@ export function SettingsPage({
   const [remoteUrl, setRemoteUrl] = useState(settings.gitRemoteUrl);
   const [branch, setBranch] = useState(settings.gitBranch);
   const [autoSync, setAutoSync] = useState(settings.autoSync);
+  const [syncIntervalInput, setSyncIntervalInput] = useState(
+    String(settings.syncIntervalMinutes),
+  );
   const [displayName, setDisplayName] = useState(settings.displayName);
   const [subtitle, setSubtitle] = useState(settings.subtitle);
   const [avatarText, setAvatarText] = useState(settings.avatarText);
@@ -249,6 +257,7 @@ export function SettingsPage({
     setRemoteUrl(settings.gitRemoteUrl);
     setBranch(settings.gitBranch);
     setAutoSync(settings.autoSync);
+    setSyncIntervalInput(String(settings.syncIntervalMinutes));
     setDisplayName(settings.displayName);
     setSubtitle(settings.subtitle);
     setAvatarText(settings.avatarText);
@@ -285,6 +294,7 @@ export function SettingsPage({
       gitRemoteUrl: remoteUrl,
       gitBranch: branch,
       autoSync,
+      syncIntervalMinutes: normalizeSyncIntervalMinutes(Number(syncIntervalInput.trim())),
       displayName,
       subtitle,
       avatarText,
@@ -306,6 +316,7 @@ export function SettingsPage({
     setRemoteUrl(draft.gitRemoteUrl);
     setBranch(draft.gitBranch);
     setAutoSync(draft.autoSync);
+    setSyncIntervalInput(String(draft.syncIntervalMinutes));
     setDisplayName(draft.displayName);
     setSubtitle(draft.subtitle);
     setAvatarText(draft.avatarText);
@@ -428,6 +439,11 @@ export function SettingsPage({
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (busy) return;
+    const syncIntervalError = validateSyncIntervalInput(syncIntervalInput);
+    if (syncIntervalError) {
+      setFeedback({ kind: "error", text: syncIntervalError });
+      return;
+    }
     const draft = getDraft();
     const dataDirError = validateDataDir(draft.dataDir);
     if (dataDirError) {
@@ -446,6 +462,11 @@ export function SettingsPage({
 
   async function handlePush() {
     if (busy) return;
+    const syncIntervalError = validateSyncIntervalInput(syncIntervalInput);
+    if (syncIntervalError) {
+      setFeedback({ kind: "error", text: syncIntervalError });
+      return;
+    }
     const draft = getDraft();
     const configError = validateGitConfig(draft.gitRemoteUrl, draft.gitBranch);
     if (configError) {
@@ -462,6 +483,11 @@ export function SettingsPage({
 
   async function handlePull() {
     if (busy) return;
+    const syncIntervalError = validateSyncIntervalInput(syncIntervalInput);
+    if (syncIntervalError) {
+      setFeedback({ kind: "error", text: syncIntervalError });
+      return;
+    }
     const draft = getDraft();
     const configError = validateGitConfig(draft.gitRemoteUrl, draft.gitBranch);
     if (configError) {
@@ -1264,7 +1290,7 @@ export function SettingsPage({
             </div>
           </div>
 
-          <form className="settings-form" onSubmit={handleSubmit}>
+          <form className="settings-form" noValidate onSubmit={handleSubmit}>
             <label className="dialog__field">
               <span>仓库地址</span>
               <input
@@ -1296,6 +1322,25 @@ export function SettingsPage({
                 disabled={disabled}
               />
             </label>
+
+            <label className="dialog__field">
+              <span>同步间隔（分钟）</span>
+              <input
+                type="number"
+                min={MIN_SYNC_INTERVAL_MINUTES}
+                max={MAX_SYNC_INTERVAL_MINUTES}
+                step={1}
+                value={syncIntervalInput}
+                onChange={(event) => setSyncIntervalInput(event.currentTarget.value)}
+                placeholder={String(DEFAULT_SYNC_INTERVAL_MINUTES)}
+                disabled={disabled}
+              />
+            </label>
+
+            <p className="settings-hint">
+              开启「自动同步」后，应用启动时会检查一次远端，并按此间隔定时检查个人 Git 远端是否有变更，检测到变更时自动拉取最新数据；团队清单可在其同步栏中单独配置同步间隔，未单独配置的团队清单跟随此间隔。允许{" "}
+              {MIN_SYNC_INTERVAL_MINUTES}–{MAX_SYNC_INTERVAL_MINUTES} 分钟。
+            </p>
 
             <div className="settings-form__footer">
               <span className="settings-form__note">
@@ -1357,7 +1402,7 @@ export function SettingsPage({
             )}
           </div>
           <p className="settings-hint">
-            推送会一并提交任务数据与本地配置（个人资料、外观主题、字体、字号与文字样式等，不含数据目录、自动同步开关与仓库设置）；拉取会用远端任务覆盖本机任务并恢复远端配置，同时保留本机数据目录、自动同步开关与仓库设置。
+            推送会一并提交任务数据与本地配置（个人资料、外观主题、字体、字号与文字样式等，不含数据目录、自动同步开关、同步间隔与仓库设置）；拉取会用远端任务覆盖本机任务并恢复远端配置，同时保留本机数据目录、自动同步开关、同步间隔与仓库设置。
           </p>
         </section>
       </>

@@ -80,6 +80,8 @@ export const bridge = {
     callCommand("git_check_credentials", { remoteUrl }),
   gitStoreCredentials: (remoteUrl: string, username: string, password: string) =>
     callCommand("git_store_credentials", { remoteUrl, username, password }),
+  gitRemoteRevision: (remoteUrl: string, branch: string, scope: "personal" | "team") =>
+    callCommand("git_remote_revision", { remoteUrl, branch, scope }),
   onTick,
   onOpenSettings,
 } as const;
@@ -89,6 +91,7 @@ export type { BridgeErrorCode } from "./errors";
 export type {
   GitCredentialStatus,
   GitPushResult,
+  GitRemoteRevision,
   NativeCommandName,
   SystemInfo,
   TickPayload,

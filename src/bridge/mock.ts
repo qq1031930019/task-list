@@ -116,6 +116,16 @@ function gitCredentialKey(protocol: string, host: string): string {
   return `task-list.git-credential:${protocol}//${host}`;
 }
 
+/** 根据远端模拟数据内容生成稳定的短哈希，作为远端提交标识 */
+function hashRevision(input: string): string {
+  let hash = 2166136261;
+  for (let index = 0; index < input.length; index += 1) {
+    hash ^= input.charCodeAt(index);
+    hash = Math.imul(hash, 16777619);
+  }
+  return (hash >>> 0).toString(16).padStart(8, "0");
+}
+
 function readMockCredential(
   protocol: string,
   host: string,
@@ -347,6 +357,29 @@ const handlers: MockHandlers = {
       username: trimmedUsername,
       message: null,
     };
+  },
+
+  git_remote_revision: async ({ remoteUrl, branch, scope }) => {
+    validateGitConfig(remoteUrl, branch);
+    try {
+      if (scope === "team") {
+        const value = window.localStorage.getItem(gitTeamKey(remoteUrl, branch));
+        return value === null
+          ? { exists: false, commit: null }
+          : { exists: true, commit: hashRevision(value) };
+      }
+      const stateValue = window.localStorage.getItem(gitRemoteKey(remoteUrl, branch));
+      const settingsValue = window.localStorage.getItem(gitRemoteSettingsKey(remoteUrl, branch));
+      if (stateValue === null && settingsValue === null) {
+        return { exists: false, commit: null };
+      }
+      return {
+        exists: true,
+        commit: hashRevision(`${stateValue ?? ""}\n${settingsValue ?? ""}`),
+      };
+    } catch {
+      throw "浏览器模拟远端读取失败";
+    }
   },
 };
 

@@ -14,6 +14,7 @@ import { TaskDetail } from "./components/TaskDetail";
 import { TaskPane } from "./components/TaskPane";
 import type { TeamView } from "./components/TaskPane";
 import { TeamGroupDialog } from "./components/TeamGroupDialog";
+import { TeamSyncDialog } from "./components/TeamSyncDialog";
 import {
   DARK_THEME_COLOR_ID,
   DEFAULT_FONT_SIZE,
@@ -24,9 +25,11 @@ import {
   mergeRemoteSettingsJson,
   normalizeFontSize,
   normalizeSettings,
+  normalizeSyncIntervalMinutes,
   sanitizeSettings,
   validateDataDir,
   validateGitConfig,
+  validateSyncIntervalInput,
 } from "./settings";
 import type { AppSettings, SettingsActionResult } from "./settings";
 import { DEFAULT_LIST_ID } from "./todo/seed";
@@ -73,6 +76,7 @@ function App() {
     deleteStep,
     addList,
     replaceTeamList,
+    setTeamSyncInterval,
     addTeamGroup,
     renameTeamGroup,
     deleteTeamGroup,
@@ -88,6 +92,7 @@ function App() {
   const [newTeamOpen, setNewTeamOpen] = useState(false);
   const [newTeamGroupId, setNewTeamGroupId] = useState<string | null>(null);
   const [teamGroupDialog, setTeamGroupDialog] = useState<TeamGroupDialogState | null>(null);
+  const [teamSyncDialogListId, setTeamSyncDialogListId] = useState<string | null>(null);
   const [teamStatus, setTeamStatus] = useState<Record<string, TeamSyncStatus>>({});
   const [undo, setUndo] = useState<UndoState | null>(null);
   const undoTimerRef = useRef<number | null>(null);
@@ -103,12 +108,27 @@ function App() {
   const pushQueueRef = useRef<Promise<unknown>>(Promise.resolve());
   const teamBaselineRef = useRef<Map<string, string>>(new Map());
   const teamPushQueueRef = useRef<Promise<unknown>>(Promise.resolve());
+  const stateRef = useRef<TodoState | null>(null);
+  const settingsRef = useRef<AppSettings>(DEFAULT_SETTINGS);
+  const personalRevisionRef = useRef<{ key: string; commit: string } | null>(null);
+  const teamRevisionRef = useRef<Map<string, { key: string; commit: string }>>(new Map());
+  const checkInFlightRef = useRef<Set<string>>(new Set());
+  const remoteCheckQueueRef = useRef<Promise<unknown>>(Promise.resolve());
 
   useEffect(() => {
     return () => {
       if (undoTimerRef.current !== null) window.clearTimeout(undoTimerRef.current);
     };
   }, []);
+
+  // 记录最新任务数据与设置引用，供定时远端检查读取
+  useEffect(() => {
+    stateRef.current = state;
+  }, [state]);
+
+  useEffect(() => {
+    settingsRef.current = settings;
+  }, [settings]);
 
   // 撤销恢复后把焦点移回任务行
   useEffect(() => {
@@ -272,6 +292,30 @@ function App() {
       undoTimerRef.current = null;
     }
   }, []);
+
+  // 应用从 Git 远端拉取的任务数据，并同步团队仓库基线与选择状态
+  const applyRemoteState = useCallback(
+    (next: TodoState) => {
+      lastSyncedJsonRef.current = JSON.stringify(next);
+      const teamIds = new Set<string>();
+      for (const list of next.lists) {
+        if (!list.team) continue;
+        teamIds.add(list.id);
+        teamBaselineRef.current.set(list.id, buildTeamPayload(list, next.tasks));
+      }
+      for (const id of Array.from(teamBaselineRef.current.keys())) {
+        if (teamIds.has(id)) continue;
+        teamBaselineRef.current.delete(id);
+        teamRevisionRef.current.delete(id);
+      }
+      replaceState(next);
+      dismissUndo();
+      pendingFocusRef.current = null;
+      setSelectedTaskId(null);
+      setQuery("");
+    },
+    [replaceState, dismissUndo],
+  );
 
   const handleOpenSettings = useCallback(() => {
     setSettingsOpen(true);
@@ -590,12 +634,7 @@ function App() {
         }
         if (!next) return { error: "远端任务数据格式无法识别", message: null };
 
-        lastSyncedJsonRef.current = JSON.stringify(next);
-        replaceState(next);
-        dismissUndo();
-        pendingFocusRef.current = null;
-        setSelectedTaskId(null);
-        setQuery("");
+        applyRemoteState(next);
         setSyncError(null);
         return {
           error: null,
@@ -606,8 +645,302 @@ function App() {
         return { error: `拉取失败：${errorMessage(pullError)}`, message: null };
       }
     },
-    [replaceState, dismissUndo, settings.dataDir, syncDataDir],
+    [applyRemoteState, settings.dataDir, syncDataDir],
   );
+
+  // 定时检查个人远端是否有新提交，有变更时自动拉取任务与配置
+  const checkPersonalRemote = useCallback(async (): Promise<void> => {
+    const currentSettings = settingsRef.current;
+    const currentState = stateRef.current;
+    const remoteUrl = currentSettings.gitRemoteUrl;
+    if (!currentSettings.autoSync || !currentState || !remoteUrl) return;
+    const branch = currentSettings.gitBranch;
+    const key = `${remoteUrl}#${branch}`;
+
+    let revision: { exists: boolean; commit: string | null };
+    try {
+      revision = await bridge.gitRemoteRevision(remoteUrl, branch, "personal");
+    } catch {
+      return;
+    }
+    if (!revision.exists || !revision.commit) return;
+    const seen = personalRevisionRef.current;
+    if (seen && seen.key === key && seen.commit === revision.commit) return;
+
+    // 本地有尚未推送的修改时跳过本轮，等待自动推送完成后再拉取，避免覆盖本地数据
+    if (
+      lastSyncedJsonRef.current !== JSON.stringify(currentState) ||
+      lastSyncedSettingsRef.current !== buildSyncSettingsJson(currentSettings)
+    ) {
+      return;
+    }
+
+    let raw: string | null;
+    let rawSettings: string | null;
+    try {
+      [raw, rawSettings] = await Promise.all([
+        bridge.gitPullTodoState(remoteUrl, branch),
+        bridge.gitPullAppSettings(remoteUrl, branch),
+      ]);
+    } catch {
+      return;
+    }
+
+    // 检查期间若本地又有修改，同样跳过，避免覆盖刚刚编辑的内容
+    const latestState = stateRef.current;
+    const latestSettings = settingsRef.current;
+    if (!latestState) return;
+    if (
+      lastSyncedJsonRef.current !== JSON.stringify(latestState) ||
+      lastSyncedSettingsRef.current !== buildSyncSettingsJson(latestSettings)
+    ) {
+      return;
+    }
+
+    let next: TodoState | null = null;
+    if (raw) {
+      try {
+        next = sanitizeState(JSON.parse(raw));
+      } catch {
+        next = null;
+      }
+      if (!next) {
+        personalRevisionRef.current = { key, commit: revision.commit };
+        setSyncError("定时检查发现远端任务数据格式无法识别，已跳过自动拉取");
+        return;
+      }
+    }
+
+    const remoteStateUnchanged =
+      next === null || JSON.stringify(next) === lastSyncedJsonRef.current;
+    const remoteSettingsUnchanged =
+      !rawSettings || rawSettings === lastSyncedSettingsRef.current;
+    personalRevisionRef.current = { key, commit: revision.commit };
+    if (remoteStateUnchanged && remoteSettingsUnchanged) return;
+
+    if (!remoteSettingsUnchanged && rawSettings) {
+      let mergedSettings: AppSettings;
+      try {
+        mergedSettings = mergeRemoteSettingsJson(rawSettings, latestSettings);
+      } catch (settingsError: unknown) {
+        setSyncError(`定时同步远端配置失败：${errorMessage(settingsError)}`);
+        return;
+      }
+      try {
+        await bridge.saveAppSettings(JSON.stringify(mergedSettings));
+      } catch (saveError: unknown) {
+        setSyncError(`保存远端配置失败：${errorMessage(saveError)}`);
+        return;
+      }
+      lastSyncedSettingsRef.current = buildSyncSettingsJson(mergedSettings);
+      setSettings(mergedSettings);
+    }
+
+    if (!remoteStateUnchanged && next) {
+      applyRemoteState(next);
+    }
+    setSyncError(null);
+  }, [applyRemoteState]);
+
+  // 定时检查指定团队仓库是否有新提交，有变更时自动拉取团队任务清单
+  const checkTeamRemote = useCallback(
+    async (listId: string): Promise<void> => {
+      if (!settingsRef.current.autoSync) return;
+      const stateNow = stateRef.current;
+      const list = stateNow?.lists.find((item) => item.id === listId);
+      if (!stateNow || !list?.team) {
+        teamRevisionRef.current.delete(listId);
+        return;
+      }
+      const team = list.team;
+      const key = teamConfigKey(team.remoteUrl, team.branch);
+
+      let revision: { exists: boolean; commit: string | null };
+      try {
+        revision = await bridge.gitRemoteRevision(team.remoteUrl, team.branch, "team");
+      } catch {
+        return;
+      }
+      if (!revision.exists || !revision.commit) return;
+      const seen = teamRevisionRef.current.get(listId);
+      if (seen && seen.key === key && seen.commit === revision.commit) return;
+
+      // 本地团队清单有未推送的修改时跳过，等待自动推送完成
+      const localPayload = buildTeamPayload(list, stateNow.tasks);
+      const baseline = teamBaselineRef.current.get(listId);
+      if (baseline !== undefined && baseline !== localPayload) return;
+
+      let raw: string | null;
+      try {
+        raw = await bridge.gitPullTeamState(team.remoteUrl, team.branch);
+      } catch {
+        return;
+      }
+
+      const latestState = stateRef.current;
+      const latestList = latestState?.lists.find((item) => item.id === listId);
+      if (!latestState || !latestList?.team) return;
+      const latestPayload = buildTeamPayload(latestList, latestState.tasks);
+      const latestBaseline = teamBaselineRef.current.get(listId);
+      if (latestBaseline !== undefined && latestBaseline !== latestPayload) return;
+
+      teamRevisionRef.current.set(listId, {
+        key: teamConfigKey(latestList.team.remoteUrl, latestList.team.branch),
+        commit: revision.commit,
+      });
+      if (!raw || raw === latestBaseline) return;
+
+      const parsed = parseTeamPayload(raw, listId, {
+        name: latestList.name,
+        color: latestList.color,
+      });
+      if (!parsed) {
+        setTeamStatus((prev) => ({
+          ...prev,
+          [listId]: {
+            syncing: false,
+            lastSyncedAt: prev[listId]?.lastSyncedAt ?? null,
+            error: "远端团队清单文件格式无法识别",
+          },
+        }));
+        return;
+      }
+
+      const tasksWithListId = parsed.tasks.map((task) => ({ ...task, listId }));
+      teamBaselineRef.current.set(
+        listId,
+        buildTeamPayload(
+          { ...latestList, name: parsed.name, color: parsed.color },
+          tasksWithListId,
+        ),
+      );
+      dismissUndo();
+      replaceTeamList(listId, parsed);
+      setSelectedTaskId((current) => {
+        if (!current) return current;
+        const selected = latestState.tasks.find((task) => task.id === current);
+        if (!selected || selected.listId !== listId) return current;
+        return parsed.tasks.some((task) => task.id === current) ? current : null;
+      });
+      setTeamStatus((prev) => ({
+        ...prev,
+        [listId]: { syncing: false, lastSyncedAt: Date.now(), error: null },
+      }));
+    },
+    [replaceTeamList, dismissUndo],
+  );
+
+  // 串行执行远端检查；同一目标已有检查在执行时跳过，避免重复拉取
+  const scheduleRemoteCheck = useCallback(
+    (key: string, run: () => Promise<void>): Promise<void> => {
+      if (!settingsRef.current.autoSync || checkInFlightRef.current.has(key)) {
+        return Promise.resolve();
+      }
+      checkInFlightRef.current.add(key);
+      const task = remoteCheckQueueRef.current.then(run);
+      remoteCheckQueueRef.current = task.catch(() => undefined);
+      return task.then(
+        () => {
+          checkInFlightRef.current.delete(key);
+        },
+        () => {
+          checkInFlightRef.current.delete(key);
+        },
+      );
+    },
+    [],
+  );
+
+  // 开启自动同步后，启动时检查一次个人远端，并按全局同步间隔定时检查远端变更
+  useEffect(() => {
+    if (!settingsReady || !settings.autoSync || !settings.gitRemoteUrl) return;
+    const intervalMs =
+      normalizeSyncIntervalMinutes(settings.syncIntervalMinutes) * 60_000;
+    let cancelled = false;
+    let timer: number | null = null;
+
+    function schedule(delay: number) {
+      if (cancelled) return;
+      timer = window.setTimeout(() => {
+        void (async () => {
+          await scheduleRemoteCheck("personal", checkPersonalRemote);
+          schedule(intervalMs);
+        })();
+      }, delay);
+    }
+
+    schedule(2000);
+    return () => {
+      cancelled = true;
+      if (timer !== null) window.clearTimeout(timer);
+    };
+  }, [
+    settingsReady,
+    settings.autoSync,
+    settings.gitRemoteUrl,
+    settings.syncIntervalMinutes,
+    scheduleRemoteCheck,
+    checkPersonalRemote,
+  ]);
+
+  const globalSyncInterval = normalizeSyncIntervalMinutes(settings.syncIntervalMinutes);
+  const teamSyncPlan = useMemo(() => {
+    if (!state) return [];
+    return state.lists
+      .filter((list) => list.team)
+      .map((list) => ({
+        id: list.id,
+        intervalMinutes: normalizeSyncIntervalMinutes(
+          list.team?.syncIntervalMinutes ?? globalSyncInterval,
+        ),
+      }));
+  }, [state, globalSyncInterval]);
+  const teamSyncSignature = useMemo(() => JSON.stringify(teamSyncPlan), [teamSyncPlan]);
+
+  // 各团队清单按各自配置的间隔（未配置时跟随全局）启动后检查一次并定时检查远端变更
+  useEffect(() => {
+    if (!settingsReady || !settings.autoSync || teamSyncSignature.length === 0) return;
+    let entries: Array<{ id: string; intervalMinutes: number }>;
+    try {
+      entries = JSON.parse(teamSyncSignature) as Array<{
+        id: string;
+        intervalMinutes: number;
+      }>;
+    } catch {
+      return;
+    }
+    if (!Array.isArray(entries) || entries.length === 0) return;
+
+    let cancelled = false;
+    const timers = new Map<string, number>();
+
+    function schedule(id: string, intervalMs: number, delay: number) {
+      if (cancelled) return;
+      const handle = window.setTimeout(() => {
+        void (async () => {
+          await scheduleRemoteCheck(`team:${id}`, () => checkTeamRemote(id));
+          schedule(id, intervalMs, intervalMs);
+        })();
+      }, delay);
+      timers.set(id, handle);
+    }
+
+    for (const entry of entries) {
+      schedule(entry.id, entry.intervalMinutes * 60_000, 2000);
+    }
+
+    return () => {
+      cancelled = true;
+      for (const handle of timers.values()) window.clearTimeout(handle);
+      timers.clear();
+    };
+  }, [
+    settingsReady,
+    settings.autoSync,
+    teamSyncSignature,
+    scheduleRemoteCheck,
+    checkTeamRemote,
+  ]);
 
   // 开启自动同步后，本地任务或配置变化时延迟推送
   useEffect(() => {
@@ -675,6 +1008,8 @@ function App() {
     const listId = viewId.slice("list:".length);
     deleteList(listId);
     teamBaselineRef.current.delete(listId);
+    teamRevisionRef.current.delete(listId);
+    setTeamSyncDialogListId((current) => (current === listId ? null : current));
     setTeamStatus((prev) => {
       if (!(listId in prev)) return prev;
       const next = { ...prev };
@@ -913,6 +1248,21 @@ function App() {
   );
   const handleOpenSidebar = useCallback(() => setSidebarOpen(true), []);
   const handleCloseSidebar = useCallback(() => setSidebarOpen(false), []);
+  const handleCloseTeamSyncDialog = useCallback(() => setTeamSyncDialogListId(null), []);
+  const handleSaveTeamSyncInterval = useCallback(
+    (listId: string, minutes: number | null): string | null => {
+      const current = stateRef.current;
+      const list = current?.lists.find((item) => item.id === listId);
+      if (!current || !list?.team) return "团队清单不存在";
+      if (minutes !== null) {
+        const validation = validateSyncIntervalInput(String(minutes));
+        if (validation) return validation;
+      }
+      setTeamSyncInterval(listId, minutes);
+      return null;
+    },
+    [setTeamSyncInterval],
+  );
 
   if (!state || !counts) {
     return (
@@ -932,6 +1282,7 @@ function App() {
     : null;
   const activeTeam = activeList?.team ?? null;
   const activeTeamStatus = activeList ? teamStatus[activeList.id] : undefined;
+  const globalSyncIntervalMinutes = normalizeSyncIntervalMinutes(settings.syncIntervalMinutes);
   const teamView: TeamView | null =
     activeList && activeTeam
       ? {
@@ -940,9 +1291,17 @@ function App() {
           syncing: activeTeamStatus?.syncing ?? false,
           lastSyncedAt: activeTeamStatus?.lastSyncedAt ?? null,
           error: activeTeamStatus?.error ?? null,
+          syncIntervalMinutes: normalizeSyncIntervalMinutes(
+            activeTeam.syncIntervalMinutes ?? globalSyncIntervalMinutes,
+          ),
           onPull: () => void handlePullTeam(activeList.id),
           onPush: () => handlePushTeam(activeList.id),
+          onConfigureSyncInterval: () => setTeamSyncDialogListId(activeList.id),
         }
+      : null;
+  const teamSyncDialogList =
+    teamSyncDialogListId !== null
+      ? (state.lists.find((list) => list.id === teamSyncDialogListId) ?? null)
       : null;
   const toastError = error ?? syncError;
   const dismissToastError = () => {
@@ -1097,6 +1456,19 @@ function App() {
           onCreate={handleCreateTeamGroup}
           onRename={handleRenameTeamGroupSubmit}
           onDelete={handleDeleteTeamGroupConfirm}
+        />
+      )}
+
+      {teamSyncDialogList?.team && (
+        <TeamSyncDialog
+          key={teamSyncDialogList.id}
+          listName={teamSyncDialogList.name}
+          remoteUrl={teamSyncDialogList.team.remoteUrl}
+          branch={teamSyncDialogList.team.branch}
+          overrideMinutes={teamSyncDialogList.team.syncIntervalMinutes ?? null}
+          globalMinutes={globalSyncIntervalMinutes}
+          onClose={handleCloseTeamSyncDialog}
+          onSave={(minutes) => handleSaveTeamSyncInterval(teamSyncDialogList.id, minutes)}
         />
       )}
 

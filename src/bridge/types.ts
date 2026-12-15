@@ -26,6 +26,12 @@ export interface GitPushResult {
   commit: string | null;
 }
 
+/** Git 远端分支当前提交信息，用于判断远端是否有新变更 */
+export interface GitRemoteRevision {
+  exists: boolean;
+  commit: string | null;
+}
+
 /** 本地 Git 登录凭证检测结果 */
 export interface GitCredentialStatus {
   authenticated: boolean;
@@ -76,6 +82,11 @@ export interface NativeCommands {
   git_store_credentials: {
     args: { remoteUrl: string; username: string; password: string };
     result: GitCredentialStatus;
+  };
+  /** 读取 Git 远端分支当前提交，用于定时检查远端是否有变更 */
+  git_remote_revision: {
+    args: { remoteUrl: string; branch: string; scope: "personal" | "team" };
+    result: GitRemoteRevision;
   };
 }
 

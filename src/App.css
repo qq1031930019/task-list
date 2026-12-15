@@ -1215,7 +1215,8 @@ textarea:focus-visible { outline: none; }
 }
 
 .dialog__field input[type="text"],
-.dialog__field input[type="password"] {
+.dialog__field input[type="password"],
+.dialog__field input[type="number"] {
   height: 40px;
   padding: 0 12px;
   border: 1px solid var(--border-strong);
@@ -1229,13 +1230,15 @@ textarea:focus-visible { outline: none; }
 }
 
 .dialog__field input[type="text"]:focus,
-.dialog__field input[type="password"]:focus {
+.dialog__field input[type="password"]:focus,
+.dialog__field input[type="number"]:focus {
   border-color: var(--brand);
   box-shadow: 0 0 0 3px rgba(37, 100, 207, 0.14);
 }
 
 .dialog__field input[type="text"]:disabled,
-.dialog__field input[type="password"]:disabled {
+.dialog__field input[type="password"]:disabled,
+.dialog__field input[type="number"]:disabled {
   background: var(--surface-sunken);
   color: var(--text-tertiary);
   cursor: not-allowed;
@@ -3430,6 +3433,20 @@ body:has(.app-shell--dark) { background-color: #0b1220; }
 }
 
 .team-sync-bar__actions .btn--ghost:disabled { opacity: 0.5; }
+
+.team-sync-option {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--border-light);
+  border-radius: var(--radius-lg);
+  background: var(--surface-sunken);
+  font-size: calc(12px * var(--font-scale, 1));
+  line-height: 1.5;
+  color: var(--text-secondary);
+}
 
 .app-shell--themed.app-shell--image .team-sync-bar:not(.team-sync-bar--error) {
   background: rgba(255, 255, 255, var(--theme-card-alpha, 0.68));

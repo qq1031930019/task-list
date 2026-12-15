@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import { bridge } from "../bridge";
+import { normalizeSyncIntervalMinutes } from "../settings";
 import { createSeedState, DEFAULT_LIST_ID } from "./seed";
 import type { TeamConfig, TeamGroup, TodoList, TodoState, TodoStep, TodoTask } from "./types";
 import { createId } from "./utils";
@@ -69,7 +70,16 @@ function sanitizeTeamConfig(raw: unknown): TeamConfig | null {
     typeof raw.groupId === "string" && raw.groupId.trim().length > 0
       ? raw.groupId.trim()
       : undefined;
-  return { remoteUrl, branch, ...(groupId ? { groupId } : {}) };
+  const syncIntervalMinutes =
+    typeof raw.syncIntervalMinutes === "number" && Number.isFinite(raw.syncIntervalMinutes)
+      ? normalizeSyncIntervalMinutes(raw.syncIntervalMinutes)
+      : undefined;
+  return {
+    remoteUrl,
+    branch,
+    ...(groupId ? { groupId } : {}),
+    ...(syncIntervalMinutes !== undefined ? { syncIntervalMinutes } : {}),
+  };
 }
 
 function sanitizeTeamGroup(raw: unknown): TeamGroup | null {
@@ -137,6 +147,8 @@ export interface TodoStore {
   addList: (name: string, color: string, options?: AddListOptions) => TodoList | null;
   /** 用远端拉取的数据替换团队清单的名称、颜色与任务 */
   replaceTeamList: (id: string, payload: TeamListPayload) => void;
+  /** 设置团队清单独立的同步间隔；传 null 表示跟随全局同步间隔 */
+  setTeamSyncInterval: (id: string, minutes: number | null) => void;
   addTeamGroup: (name: string) => TeamGroup | null;
   renameTeamGroup: (id: string, name: string) => void;
   /** 删除分组，分组内的清单保留为未分组 */
@@ -355,6 +367,37 @@ export function useTodoStore(): TodoStore {
     });
   }, []);
 
+  const setTeamSyncInterval = useCallback((id: string, minutes: number | null) => {
+    const normalized = minutes === null ? null : normalizeSyncIntervalMinutes(minutes);
+    setState((prev) => {
+      if (!prev) return prev;
+      const target = prev.lists.find((list) => list.id === id);
+      if (!target?.team) return prev;
+      if (normalized === null) {
+        if (target.team.syncIntervalMinutes === undefined) return prev;
+      } else if (target.team.syncIntervalMinutes === normalized) {
+        return prev;
+      }
+      return {
+        ...prev,
+        lists: prev.lists.map((list) => {
+          if (list.id !== id || !list.team) return list;
+          if (normalized === null) {
+            const { syncIntervalMinutes: _interval, ...team } = list.team;
+            return { ...list, team };
+          }
+          return {
+            ...list,
+            team: {
+              ...list.team,
+              syncIntervalMinutes: normalized,
+            },
+          };
+        }),
+      };
+    });
+  }, []);
+
   const addTeamGroup = useCallback((name: string): TeamGroup | null => {
     const trimmed = Array.from(name.trim()).slice(0, 30).join("");
     if (!trimmed) return null;
@@ -436,6 +479,7 @@ export function useTodoStore(): TodoStore {
     deleteStep,
     addList,
     replaceTeamList,
+    setTeamSyncInterval,
     addTeamGroup,
     renameTeamGroup,
     deleteTeamGroup,
