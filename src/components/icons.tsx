@@ -258,3 +258,24 @@ export function FocusIcon(props: IconProps) {
     </Icon>
   );
 }
+
+export function PaletteIcon(props: IconProps) {
+  return (
+    <Icon {...props}>
+      <path d="M12 3a9 9 0 1 0 0 18c1.1 0 2-.9 2-2 0-.6-.2-1-.5-1.4-.3-.4-.5-.8-.5-1.3 0-1.1.9-2 2-2h1.5A4.5 4.5 0 0 0 21 9.8C21 5.8 17 3 12 3z" />
+      <circle cx="7.7" cy="11.2" r="1" fill="currentColor" stroke="none" />
+      <circle cx="10.8" cy="7.6" r="1" fill="currentColor" stroke="none" />
+      <circle cx="15.2" cy="8.2" r="1" fill="currentColor" stroke="none" />
+    </Icon>
+  );
+}
+
+export function ImageIcon(props: IconProps) {
+  return (
+    <Icon {...props}>
+      <rect x="3.5" y="5" width="17" height="14" rx="2" />
+      <circle cx="8.5" cy="10" r="1.5" />
+      <path d="M4 17.2l4.4-4.4 3 3 2.6-2.6L20 18.4" />
+    </Icon>
+  );
+}

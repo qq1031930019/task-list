@@ -33,12 +33,56 @@ export function getAvatarColor(id: string): AvatarColorOption {
   return AVATAR_COLORS.find((item) => item.id === id) ?? DEFAULT_AVATAR_COLOR;
 }
 
+export type ThemeMode = "solid" | "image";
+
+export interface ThemeColorOption {
+  id: string;
+  label: string;
+  /** 纯色背景值（十六进制） */
+  value: string;
+}
+
+const DEFAULT_THEME_COLOR: ThemeColorOption = { id: "default", label: "默认云灰", value: "#f4f6f9" };
+
+/** 主题纯色色板：柔和色调在白色毛玻璃面板下仍保持文字高对比度 */
+export const THEME_COLORS: ThemeColorOption[] = [
+  DEFAULT_THEME_COLOR,
+  { id: "sky", label: "晴空蓝", value: "#dbeafe" },
+  { id: "mint", label: "薄荷绿", value: "#dcf5ea" },
+  { id: "lavender", label: "薰衣草", value: "#e9e4fb" },
+  { id: "peach", label: "蜜桃橙", value: "#fde8dc" },
+  { id: "rose", label: "玫瑰粉", value: "#fbe3ea" },
+  { id: "lemon", label: "柠檬黄", value: "#fdf3d1" },
+  { id: "mist", label: "雾霾蓝", value: "#dde6f2" },
+  { id: "navy", label: "墨海蓝", value: "#1d3557" },
+];
+
+/** 背景图片以 base64 Data URL 形式随设置保存，限制大小避免设置文件膨胀 */
+export const MAX_THEME_IMAGE_LENGTH = 4_000_000;
+const THEME_IMAGE_PATTERN = /^data:image\/(?:png|jpeg|webp);base64,[A-Za-z0-9+/]+=*$/;
+
+export function getThemeColor(id: string): ThemeColorOption {
+  return THEME_COLORS.find((item) => item.id === id) ?? DEFAULT_THEME_COLOR;
+}
+
+export function sanitizeThemeImage(value: unknown): string {
+  if (typeof value !== "string") return "";
+  if (value.length > MAX_THEME_IMAGE_LENGTH) return "";
+  return THEME_IMAGE_PATTERN.test(value) ? value : "";
+}
+
 export interface AppSettings extends ProfileSettings {
   gitRemoteUrl: string;
   gitBranch: string;
   autoSync: boolean;
   /** 任务数据本地目录；空字符串表示使用应用默认数据目录 */
   dataDir: string;
+  /** 主题模式：纯色背景或背景图片 */
+  themeMode: ThemeMode;
+  /** 纯色主题的色板 id */
+  themeColor: string;
+  /** 背景图片 Data URL；空字符串表示未设置 */
+  themeImage: string;
 }
 
 export const DEFAULT_SETTINGS: AppSettings = {
@@ -50,6 +94,9 @@ export const DEFAULT_SETTINGS: AppSettings = {
   avatarText: "我",
   avatarColor: "blue",
   dataDir: "",
+  themeMode: "solid",
+  themeColor: DEFAULT_THEME_COLOR.id,
+  themeImage: "",
 };
 
 export interface SettingsActionResult {
@@ -100,7 +147,16 @@ export function sanitizeSettings(raw: unknown): AppSettings {
         ? normalizeColorId(raw.avatarColor)
         : DEFAULT_AVATAR_COLOR.id,
     dataDir: typeof raw.dataDir === "string" ? raw.dataDir.trim() : "",
+    themeMode: raw.themeMode === "image" ? "image" : "solid",
+    themeColor: normalizeThemeColorId(raw.themeColor),
+    themeImage: sanitizeThemeImage(raw.themeImage),
   };
+}
+
+function normalizeThemeColorId(value: unknown): string {
+  return typeof value === "string" && THEME_COLORS.some((item) => item.id === value)
+    ? value
+    : DEFAULT_THEME_COLOR.id;
 }
 
 export function normalizeSettings(input: AppSettings): AppSettings {
@@ -114,6 +170,9 @@ export function normalizeSettings(input: AppSettings): AppSettings {
     avatarText: normalizeAvatarText(input.avatarText, displayName),
     avatarColor: normalizeColorId(input.avatarColor),
     dataDir: input.dataDir.trim(),
+    themeMode: input.themeMode === "image" ? "image" : "solid",
+    themeColor: normalizeThemeColorId(input.themeColor),
+    themeImage: sanitizeThemeImage(input.themeImage),
   };
 }
 

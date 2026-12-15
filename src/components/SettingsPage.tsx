@@ -1,27 +1,32 @@
-import { useEffect, useState } from "react";
-import type { FormEvent } from "react";
+import { useEffect, useRef, useState } from "react";
+import type { ChangeEvent, FormEvent } from "react";
 
 import { bridge } from "../bridge";
 import type { SystemInfo } from "../bridge";
 import {
   AVATAR_COLORS,
+  THEME_COLORS,
   getAvatarColor,
+  getThemeColor,
   normalizeSettings,
   validateDataDir,
   validateGitConfig,
 } from "../settings";
-import type { AppSettings, SettingsActionResult } from "../settings";
+import type { AppSettings, SettingsActionResult, ThemeMode } from "../settings";
+import { readThemeImageFile } from "../themeImage";
 import {
   CheckIcon,
   ChevronLeftIcon,
   CloseIcon,
   FolderIcon,
   GitBranchIcon,
+  ImageIcon,
   InfoIcon,
+  PaletteIcon,
   UserIcon,
 } from "./icons";
 
-export type SettingsSection = "profile" | "git" | "storage" | "about";
+export type SettingsSection = "profile" | "appearance" | "git" | "storage" | "about";
 
 interface SettingsPageProps {
   settings: AppSettings;
@@ -33,12 +38,16 @@ interface SettingsPageProps {
   onPull: (settings: AppSettings) => Promise<SettingsActionResult>;
 }
 
-const SECTION_IDS: SettingsSection[] = ["profile", "git", "storage", "about"];
+const SECTION_IDS: SettingsSection[] = ["profile", "appearance", "git", "storage", "about"];
 
 const SECTION_META: Record<SettingsSection, { label: string; description: string }> = {
   profile: {
     label: "个人资料",
     description: "自定义侧边栏顶部的头像与文字",
+  },
+  appearance: {
+    label: "外观",
+    description: "选择纯色主题或自定义背景图片",
   },
   git: {
     label: "Git 同步",
@@ -78,6 +87,11 @@ export function SettingsPage({
   const [avatarText, setAvatarText] = useState(settings.avatarText);
   const [avatarColor, setAvatarColor] = useState(settings.avatarColor);
   const [dataDir, setDataDir] = useState(settings.dataDir);
+  const [themeMode, setThemeMode] = useState<ThemeMode>(settings.themeMode);
+  const [themeColor, setThemeColor] = useState(settings.themeColor);
+  const [themeImage, setThemeImage] = useState(settings.themeImage);
+  const [imageBusy, setImageBusy] = useState(false);
+  const imageInputRef = useRef<HTMLInputElement>(null);
   const [busy, setBusy] = useState<BusyKind>(null);
   const [feedback, setFeedback] = useState<Feedback | null>(null);
   const [confirmPull, setConfirmPull] = useState(false);
@@ -118,6 +132,9 @@ export function SettingsPage({
     setAvatarText(settings.avatarText);
     setAvatarColor(settings.avatarColor);
     setDataDir(settings.dataDir);
+    setThemeMode(settings.themeMode);
+    setThemeColor(settings.themeColor);
+    setThemeImage(settings.themeImage);
   }, [settings]);
 
   const disabled = busy !== null;
@@ -139,6 +156,9 @@ export function SettingsPage({
       avatarText,
       avatarColor,
       dataDir,
+      themeMode,
+      themeColor,
+      themeImage,
     });
   }
 
@@ -151,6 +171,9 @@ export function SettingsPage({
     setAvatarText(draft.avatarText);
     setAvatarColor(draft.avatarColor);
     setDataDir(draft.dataDir);
+    setThemeMode(draft.themeMode);
+    setThemeColor(draft.themeColor);
+    setThemeImage(draft.themeImage);
   }
 
   function showFeedback(result: SettingsActionResult, fallback: string) {
@@ -233,6 +256,226 @@ export function SettingsPage({
     setBusy(null);
     applyDraft(draft);
     showFeedback(result, "已从远端恢复任务数据");
+  }
+
+  async function handleImagePick(event: ChangeEvent<HTMLInputElement>) {
+    const file = event.currentTarget.files?.[0];
+    // 清空 value 以便重复选择同一张文件时也能触发 change
+    event.currentTarget.value = "";
+    if (!file) return;
+    setImageBusy(true);
+    setFeedback(null);
+    try {
+      const dataUrl = await readThemeImageFile(file);
+      setThemeImage(dataUrl);
+      setThemeMode("image");
+      setFeedback({ kind: "success", text: "已选择背景图片，点击「保存设置」后生效" });
+    } catch (error) {
+      setFeedback({
+        kind: "error",
+        text: error instanceof Error ? error.message : String(error),
+      });
+    } finally {
+      setImageBusy(false);
+    }
+  }
+
+  function renderAppearanceSection() {
+    const color = getThemeColor(themeColor);
+    const hasImage = themeImage.length > 0;
+    const previewImage = themeMode === "image" && hasImage ? themeImage : null;
+    const previewStyle = previewImage
+      ? {
+          backgroundImage: `linear-gradient(rgba(255, 255, 255, 0.12), rgba(255, 255, 255, 0.12)), url("${previewImage}")`,
+        }
+      : { backgroundColor: color.value };
+    const isDisabled = disabled || imageBusy;
+
+    return (
+      <section className="settings-card" aria-labelledby="settings-appearance-title">
+        <div className="settings-card__head">
+          <div>
+            <h3 id="settings-appearance-title">主题外观</h3>
+            <p>
+              选择纯色背景或上传一张背景图片；背景图片会压缩后随设置保存在本地，不会同步到 Git 仓库。
+            </p>
+          </div>
+        </div>
+
+        <div className="theme-preview" style={previewStyle} aria-hidden="true">
+          <div className="theme-preview__sidebar">
+            <span className="theme-preview__avatar" />
+            <span className="theme-preview__line theme-preview__line--short" />
+            <span className="theme-preview__line" />
+            <span className="theme-preview__line theme-preview__line--short" />
+          </div>
+          <div className="theme-preview__main">
+            <span className="theme-preview__title" />
+            <div className="theme-preview__row">
+              <span className="theme-preview__check" />
+              <span className="theme-preview__bar" />
+            </div>
+            <div className="theme-preview__row">
+              <span className="theme-preview__check theme-preview__check--done" />
+              <span className="theme-preview__bar theme-preview__bar--short" />
+            </div>
+            <div className="theme-preview__row">
+              <span className="theme-preview__check" />
+              <span className="theme-preview__bar" />
+            </div>
+          </div>
+          <span className="theme-preview__caption">
+            {themeMode === "image" ? (hasImage ? "背景图片" : "尚未选择图片") : color.label}
+          </span>
+        </div>
+
+        <form className="settings-form" onSubmit={handleSubmit}>
+          <fieldset className="theme-mode-group">
+            <legend>主题模式</legend>
+            <div className="theme-mode-options">
+              <label
+                className={`theme-mode-option${themeMode === "solid" ? " theme-mode-option--selected" : ""}`}
+              >
+                <input
+                  type="radio"
+                  name="theme-mode"
+                  value="solid"
+                  checked={themeMode === "solid"}
+                  onChange={() => setThemeMode("solid")}
+                  disabled={isDisabled}
+                />
+                <span className="theme-mode-option__icon" aria-hidden="true">
+                  <PaletteIcon size={18} />
+                </span>
+                <span className="theme-mode-option__text">
+                  <strong>纯色背景</strong>
+                  <small>从色板中选择一款纯色</small>
+                </span>
+                <span className="theme-mode-option__radio" aria-hidden="true" />
+              </label>
+              <label
+                className={`theme-mode-option${themeMode === "image" ? " theme-mode-option--selected" : ""}`}
+              >
+                <input
+                  type="radio"
+                  name="theme-mode"
+                  value="image"
+                  checked={themeMode === "image"}
+                  onChange={() => setThemeMode("image")}
+                  disabled={isDisabled}
+                />
+                <span className="theme-mode-option__icon" aria-hidden="true">
+                  <ImageIcon size={18} />
+                </span>
+                <span className="theme-mode-option__text">
+                  <strong>背景图片</strong>
+                  <small>选择本地图片作为背景</small>
+                </span>
+                <span className="theme-mode-option__radio" aria-hidden="true" />
+              </label>
+            </div>
+          </fieldset>
+
+          {themeMode === "solid" ? (
+            <fieldset className="profile-colors theme-colors">
+              <legend>背景颜色</legend>
+              <div className="swatches">
+                {THEME_COLORS.map((item) => {
+                  const selected = item.id === themeColor;
+                  const darkCheck = item.id === "default" || item.id === "lemon";
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      className={`swatch theme-swatch${selected ? " swatch--selected" : ""}${
+                        darkCheck ? " theme-swatch--light" : ""
+                      }`}
+                      style={{ background: item.value }}
+                      onClick={() => setThemeColor(item.id)}
+                      aria-label={item.label}
+                      aria-pressed={selected}
+                      title={item.label}
+                      disabled={isDisabled}
+                    >
+                      {selected && <CheckIcon size={14} />}
+                    </button>
+                  );
+                })}
+              </div>
+              <p className="settings-hint">
+                选择「默认云灰」时保持应用原有界面；其他颜色与背景图片都会启用半透明毛玻璃面板。
+              </p>
+            </fieldset>
+          ) : (
+            <div className="theme-image-field">
+              <span className="theme-image-field__label" id="theme-image-label">
+                背景图片
+              </span>
+              <input
+                ref={imageInputRef}
+                type="file"
+                accept="image/png,image/jpeg,image/webp,image/gif"
+                className="sr-only"
+                onChange={handleImagePick}
+                disabled={isDisabled}
+                aria-labelledby="theme-image-label"
+                tabIndex={-1}
+              />
+              {hasImage ? (
+                <div className="theme-image-preview">
+                  <img src={themeImage} alt="已选择的背景图片预览" />
+                  <div className="theme-image-preview__actions">
+                    <button
+                      type="button"
+                      className="btn btn--ghost btn--small"
+                      onClick={() => imageInputRef.current?.click()}
+                      disabled={isDisabled}
+                    >
+                      {imageBusy ? "处理中…" : "更换图片"}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn--ghost btn--small"
+                      onClick={() => setThemeImage("")}
+                      disabled={isDisabled}
+                    >
+                      移除图片
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  className="theme-image-picker"
+                  onClick={() => imageInputRef.current?.click()}
+                  disabled={isDisabled}
+                >
+                  <span className="theme-image-picker__icon" aria-hidden="true">
+                    <ImageIcon size={22} />
+                  </span>
+                  <span className="theme-image-picker__title">
+                    {imageBusy ? "正在处理图片…" : "选择背景图片"}
+                  </span>
+                  <span className="theme-image-picker__hint">
+                    支持 PNG、JPG、WebP、GIF，最大 10MB，自动压缩至 1920px 以内
+                  </span>
+                </button>
+              )}
+              <p className="settings-hint">
+                背景图片以「填充」方式铺满窗口；面板会做毛玻璃虚化处理，保证任务文字清晰可读。
+              </p>
+            </div>
+          )}
+
+          <div className="settings-form__footer">
+            <span className="settings-form__note">主题修改随「保存设置」一起生效</span>
+            <button type="submit" className="btn btn--primary" disabled={isDisabled}>
+              {busy === "save" ? "保存中…" : "保存设置"}
+            </button>
+          </div>
+        </form>
+      </section>
+    );
   }
 
   function renderProfileSection() {
@@ -619,6 +862,8 @@ export function SettingsPage({
                 >
                   {id === "profile" ? (
                     <UserIcon size={17} />
+                  ) : id === "appearance" ? (
+                    <PaletteIcon size={17} />
                   ) : id === "git" ? (
                     <GitBranchIcon size={17} />
                   ) : id === "storage" ? (
@@ -640,11 +885,13 @@ export function SettingsPage({
               </div>
               {section === "profile"
                 ? renderProfileSection()
-                : section === "git"
-                  ? renderGitSection()
-                  : section === "storage"
-                    ? renderStorageSection()
-                    : renderAboutSection()}
+                : section === "appearance"
+                  ? renderAppearanceSection()
+                  : section === "git"
+                    ? renderGitSection()
+                    : section === "storage"
+                      ? renderStorageSection()
+                      : renderAboutSection()}
             </div>
           </div>
         </div>

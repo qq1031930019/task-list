@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type { CSSProperties } from "react";
 
 import { bridge } from "./bridge";
 import { CompactTaskList } from "./components/CompactTaskList";
@@ -11,6 +12,7 @@ import { TaskDetail } from "./components/TaskDetail";
 import { TaskPane } from "./components/TaskPane";
 import {
   DEFAULT_SETTINGS,
+  getThemeColor,
   normalizeSettings,
   sanitizeSettings,
   validateDataDir,
@@ -560,8 +562,24 @@ function App() {
     if (syncError) setSyncError(null);
   };
 
+  const themeColor = getThemeColor(settings.themeColor);
+  const hasThemeImage = settings.themeMode === "image" && settings.themeImage.length > 0;
+  const hasCustomSolid = settings.themeMode === "solid" && settings.themeColor !== "default";
+  const themed = hasThemeImage || hasCustomSolid;
+  const themeStyle = themed
+    ? ({
+        "--theme-bg": themeColor.value,
+        "--theme-image": hasThemeImage ? `url("${settings.themeImage}")` : "none",
+      } as CSSProperties)
+    : undefined;
+
   return (
-    <div className={`app-shell${compactMode ? " app-shell--compact" : ""}`}>
+    <div
+      className={`app-shell${compactMode ? " app-shell--compact" : ""}${
+        themed ? " app-shell--themed" : ""
+      }${hasThemeImage ? " app-shell--image" : ""}`}
+      style={themeStyle}
+    >
       {!compactMode && (
         <Sidebar
           lists={state.lists}
