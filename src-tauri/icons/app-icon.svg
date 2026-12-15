@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#3b82f6"/>
+      <stop offset="0.55" stop-color="#2564cf"/>
+      <stop offset="1" stop-color="#1b4fa8"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="0.28" cy="0.18" r="0.75">
+      <stop offset="0" stop-color="#ffffff" stop-opacity="0.26"/>
+      <stop offset="1" stop-color="#ffffff" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="badge" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffffff"/>
+      <stop offset="1" stop-color="#eef4ff"/>
+    </linearGradient>
+    <filter id="barShadow" x="-20%" y="-40%" width="140%" height="200%">
+      <feDropShadow dx="0" dy="10" stdDeviation="14" flood-color="#0b2a66" flood-opacity="0.28"/>
+    </filter>
+    <filter id="badgeShadow" x="-30%" y="-30%" width="160%" height="170%">
+      <feDropShadow dx="0" dy="16" stdDeviation="22" flood-color="#0b2a66" flood-opacity="0.32"/>
+    </filter>
+  </defs>
+
+  <!-- Squircle plate (macOS-style margin) -->
+  <rect x="100" y="100" width="824" height="824" rx="186" fill="url(#bg)"/>
+  <rect x="100" y="100" width="824" height="824" rx="186" fill="url(#glow)"/>
+  <rect x="101.5" y="101.5" width="821" height="821" rx="184.5" fill="none" stroke="#ffffff" stroke-opacity="0.22" stroke-width="3"/>
+
+  <!-- Task rows -->
+  <rect x="288" y="316" width="448" height="72" rx="36" fill="#ffffff" filter="url(#barShadow)"/>
+  <rect x="288" y="468" width="156" height="72" rx="36" fill="#ffffff" filter="url(#barShadow)"/>
+
+  <!-- Check badge -->
+  <circle cx="646" cy="612" r="168" fill="url(#badge)" filter="url(#badgeShadow)"/>
+  <path d="M 570 616 L 622 668 L 724 556" fill="none" stroke="#1b4fa8" stroke-width="58" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>
