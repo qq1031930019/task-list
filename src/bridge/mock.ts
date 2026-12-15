@@ -90,6 +90,48 @@ function gitRemoteSettingsKey(remoteUrl: string, branch: string): string {
   return `task-list.git-remote-settings:${remoteUrl.trim()}#${branch.trim()}`;
 }
 
+function gitTeamKey(remoteUrl: string, branch: string): string {
+  return `task-list.team-remote:${remoteUrl.trim()}#${branch.trim()}`;
+}
+
+interface MockRemoteAuth {
+  protocol: "https" | "http" | "ssh" | "file";
+  host: string;
+}
+
+function parseRemoteAuth(remoteUrl: string): MockRemoteAuth {
+  const url = remoteUrl.trim();
+  if (url.startsWith("file://")) return { protocol: "file", host: "" };
+  const schemeMatch = /^(https?|ssh):\/\/(?:[^@/]*@)?([^/]+)/i.exec(url);
+  if (schemeMatch) {
+    const protocol = (schemeMatch[1] ?? "https").toLowerCase() as MockRemoteAuth["protocol"];
+    return { protocol, host: schemeMatch[2] ?? "" };
+  }
+  const scpMatch = /^[^@\s]+@([^:/\s]+):/.exec(url);
+  if (scpMatch) return { protocol: "ssh", host: scpMatch[1] ?? "" };
+  return { protocol: "https", host: url };
+}
+
+function gitCredentialKey(protocol: string, host: string): string {
+  return `task-list.git-credential:${protocol}//${host}`;
+}
+
+function readMockCredential(
+  protocol: string,
+  host: string,
+): { username: string; password: string } | null {
+  try {
+    const raw = window.localStorage.getItem(gitCredentialKey(protocol, host));
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as { username?: unknown; password?: unknown };
+    if (typeof parsed.username !== "string" || typeof parsed.password !== "string") return null;
+    if (!parsed.username || !parsed.password) return null;
+    return { username: parsed.username, password: parsed.password };
+  } catch {
+    return null;
+  }
+}
+
 type MockHandlers = {
   [K in NativeCommandName]: (args: NativeArgs<K>) => Promise<NativeResult<K>>;
 };
@@ -221,6 +263,90 @@ const handlers: MockHandlers = {
     } catch {
       throw "浏览器模拟远端写入失败";
     }
+  },
+
+  git_pull_team_state: async ({ remoteUrl, branch }) => {
+    validateGitConfig(remoteUrl, branch);
+    try {
+      return window.localStorage.getItem(gitTeamKey(remoteUrl, branch));
+    } catch {
+      throw "浏览器模拟团队仓库读取失败";
+    }
+  },
+
+  git_push_team_state: async ({ remoteUrl, branch, stateJson }) => {
+    validateGitConfig(remoteUrl, branch);
+    try {
+      const key = gitTeamKey(remoteUrl, branch);
+      const previous = window.localStorage.getItem(key);
+      if (previous === stateJson) {
+        return { updated: false, commit: null };
+      }
+      window.localStorage.setItem(key, stateJson);
+      return { updated: true, commit: "mock" };
+    } catch {
+      throw "浏览器模拟团队仓库写入失败";
+    }
+  },
+
+  git_check_credentials: async ({ remoteUrl }) => {
+    validateGitConfig(remoteUrl, "main");
+    const { protocol, host } = parseRemoteAuth(remoteUrl);
+    if (protocol === "file") {
+      return { authenticated: true, protocol, host, username: null, message: null };
+    }
+    if (protocol === "ssh") {
+      return {
+        authenticated: false,
+        protocol,
+        host,
+        username: "git",
+        message: "浏览器预览不支持 SSH 登录检测，请改用 HTTPS 地址",
+      };
+    }
+    const saved = readMockCredential(protocol, host);
+    if (saved) {
+      return {
+        authenticated: true,
+        protocol,
+        host,
+        username: saved.username,
+        message: null,
+      };
+    }
+    return {
+      authenticated: false,
+      protocol,
+      host,
+      username: null,
+      message: `本地未找到 ${host} 的 Git 登录凭证`,
+    };
+  },
+
+  git_store_credentials: async ({ remoteUrl, username, password }) => {
+    validateGitConfig(remoteUrl, "main");
+    const { protocol, host } = parseRemoteAuth(remoteUrl);
+    if (protocol !== "https" && protocol !== "http") {
+      throw "仅 HTTPS/HTTP 仓库支持账号密码登录";
+    }
+    const trimmedUsername = username.trim();
+    if (!trimmedUsername) throw "请填写 Git 用户名";
+    if (!password) throw "请填写密码或个人访问令牌";
+    try {
+      window.localStorage.setItem(
+        gitCredentialKey(protocol, host),
+        JSON.stringify({ username: trimmedUsername, password }),
+      );
+    } catch {
+      throw "浏览器模拟凭证保存失败";
+    }
+    return {
+      authenticated: true,
+      protocol,
+      host,
+      username: trimmedUsername,
+      message: null,
+    };
   },
 };
 

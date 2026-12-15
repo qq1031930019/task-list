@@ -72,10 +72,24 @@ export const bridge = {
     callCommand("git_pull_app_settings", { remoteUrl, branch }),
   gitPushTodoState: (remoteUrl: string, branch: string, stateJson: string, settingsJson: string | null) =>
     callCommand("git_push_todo_state", { remoteUrl, branch, stateJson, settingsJson }),
+  gitPullTeamState: (remoteUrl: string, branch: string) =>
+    callCommand("git_pull_team_state", { remoteUrl, branch }),
+  gitPushTeamState: (remoteUrl: string, branch: string, stateJson: string) =>
+    callCommand("git_push_team_state", { remoteUrl, branch, stateJson }),
+  gitCheckCredentials: (remoteUrl: string) =>
+    callCommand("git_check_credentials", { remoteUrl }),
+  gitStoreCredentials: (remoteUrl: string, username: string, password: string) =>
+    callCommand("git_store_credentials", { remoteUrl, username, password }),
   onTick,
   onOpenSettings,
 } as const;
 
 export { BridgeError } from "./errors";
 export type { BridgeErrorCode } from "./errors";
-export type { GitPushResult, NativeCommandName, SystemInfo, TickPayload } from "./types";
+export type {
+  GitCredentialStatus,
+  GitPushResult,
+  NativeCommandName,
+  SystemInfo,
+  TickPayload,
+} from "./types";

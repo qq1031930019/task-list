@@ -26,6 +26,15 @@ export interface GitPushResult {
   commit: string | null;
 }
 
+/** 本地 Git 登录凭证检测结果 */
+export interface GitCredentialStatus {
+  authenticated: boolean;
+  protocol: "https" | "http" | "ssh" | "file";
+  host: string;
+  username: string | null;
+  message: string | null;
+}
+
 /**
  * 命令表：key 必须与 Rust `generate_handler![]` 里的 fn 名完全一致。
  * 新增一个原生命令 = 这里加一行 + `bridge` 门面加一个方法。
@@ -53,6 +62,20 @@ export interface NativeCommands {
   git_push_todo_state: {
     args: { remoteUrl: string; branch: string; stateJson: string; settingsJson: string | null };
     result: GitPushResult;
+  };
+  /** 从 Git 远端读取团队任务清单；远端无团队清单时返回 null */
+  git_pull_team_state: { args: { remoteUrl: string; branch: string }; result: string | null };
+  /** 将团队任务清单提交并推送到 Git 远端 */
+  git_push_team_state: {
+    args: { remoteUrl: string; branch: string; stateJson: string };
+    result: GitPushResult;
+  };
+  /** 检测本机是否已有该 Git 仓库的登录凭证 */
+  git_check_credentials: { args: { remoteUrl: string }; result: GitCredentialStatus };
+  /** 保存 Git 账号密码/令牌到本机凭证管理器，并验证是否可用 */
+  git_store_credentials: {
+    args: { remoteUrl: string; username: string; password: string };
+    result: GitCredentialStatus;
   };
 }
 

@@ -5,11 +5,15 @@ import { bridge } from "./bridge";
 import { CompactTaskList } from "./components/CompactTaskList";
 import { CloseIcon } from "./components/icons";
 import { NewListDialog } from "./components/NewListDialog";
+import { NewTeamDialog } from "./components/NewTeamDialog";
+import type { NewTeamInput, NewTeamResult } from "./components/NewTeamDialog";
 import { SettingsPage } from "./components/SettingsPage";
 import type { SettingsSection } from "./components/SettingsPage";
 import { Sidebar } from "./components/Sidebar";
 import { TaskDetail } from "./components/TaskDetail";
 import { TaskPane } from "./components/TaskPane";
+import type { TeamView } from "./components/TaskPane";
+import { TeamGroupDialog } from "./components/TeamGroupDialog";
 import {
   DARK_THEME_COLOR_ID,
   DEFAULT_FONT_SIZE,
@@ -27,7 +31,9 @@ import {
 import type { AppSettings, SettingsActionResult } from "./settings";
 import { DEFAULT_LIST_ID } from "./todo/seed";
 import { sanitizeState, useTodoStore } from "./todo/store";
-import type { TodoState, TodoTask, ViewId } from "./todo/types";
+import { buildTeamPayload, parseTeamPayload, teamConfigKey } from "./todo/team";
+import type { TeamConfig, TeamGroup, TodoState, TodoTask, ViewId } from "./todo/types";
+import { createId } from "./todo/utils";
 import "./App.css";
 
 interface UndoState {
@@ -35,6 +41,17 @@ interface UndoState {
   index: number;
   reopenDetail: boolean;
 }
+
+interface TeamSyncStatus {
+  syncing: boolean;
+  lastSyncedAt: number | null;
+  error: string | null;
+}
+
+type TeamGroupDialogState =
+  | { mode: "create" }
+  | { mode: "rename"; group: TeamGroup }
+  | { mode: "delete"; group: TeamGroup };
 
 function errorMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
@@ -55,6 +72,10 @@ function App() {
     updateStep,
     deleteStep,
     addList,
+    replaceTeamList,
+    addTeamGroup,
+    renameTeamGroup,
+    deleteTeamGroup,
     deleteList,
     reorderTask,
   } = useTodoStore();
@@ -64,6 +85,10 @@ function App() {
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [newListOpen, setNewListOpen] = useState(false);
+  const [newTeamOpen, setNewTeamOpen] = useState(false);
+  const [newTeamGroupId, setNewTeamGroupId] = useState<string | null>(null);
+  const [teamGroupDialog, setTeamGroupDialog] = useState<TeamGroupDialogState | null>(null);
+  const [teamStatus, setTeamStatus] = useState<Record<string, TeamSyncStatus>>({});
   const [undo, setUndo] = useState<UndoState | null>(null);
   const undoTimerRef = useRef<number | null>(null);
   const pendingFocusRef = useRef<string | null>(null);
@@ -76,6 +101,8 @@ function App() {
   const lastSyncedJsonRef = useRef<string | null>(null);
   const lastSyncedSettingsRef = useRef<string | null>(null);
   const pushQueueRef = useRef<Promise<unknown>>(Promise.resolve());
+  const teamBaselineRef = useRef<Map<string, string>>(new Map());
+  const teamPushQueueRef = useRef<Promise<unknown>>(Promise.resolve());
 
   useEffect(() => {
     return () => {
@@ -329,6 +356,44 @@ function App() {
     [],
   );
 
+  // 串行化团队清单推送，并记录每个团队列表的同步状态
+  const pushTeamPayload = useCallback(
+    (listId: string, team: TeamConfig, stateJson: string): Promise<void> => {
+      setTeamStatus((prev) => ({
+        ...prev,
+        [listId]: {
+          syncing: true,
+          lastSyncedAt: prev[listId]?.lastSyncedAt ?? null,
+          error: null,
+        },
+      }));
+      const run = teamPushQueueRef.current.then(() =>
+        bridge.gitPushTeamState(team.remoteUrl, team.branch, stateJson),
+      );
+      teamPushQueueRef.current = run.catch(() => undefined);
+      return run.then(
+        () => {
+          teamBaselineRef.current.set(listId, stateJson);
+          setTeamStatus((prev) => ({
+            ...prev,
+            [listId]: { syncing: false, lastSyncedAt: Date.now(), error: null },
+          }));
+        },
+        (pushError: unknown) => {
+          setTeamStatus((prev) => ({
+            ...prev,
+            [listId]: {
+              syncing: false,
+              lastSyncedAt: prev[listId]?.lastSyncedAt ?? null,
+              error: errorMessage(pushError),
+            },
+          }));
+        },
+      );
+    },
+    [],
+  );
+
   // 切换数据目录失败时回滚设置文件中的 dataDir，避免后续读写落到异常目录
   const revertDataDir = useCallback(
     async (config: AppSettings, previousDataDir: string) => {
@@ -574,9 +639,48 @@ function App() {
     return () => window.clearTimeout(timer);
   }, [state, settings, settingsReady, pushState]);
 
+  // 团队清单变化后自动推送（本地改动防抖 1.5 秒）
+  useEffect(() => {
+    if (!state || !settingsReady) return;
+    const teamLists = state.lists.filter((list) => list.team);
+    const teamIds = new Set(teamLists.map((list) => list.id));
+    for (const id of Array.from(teamBaselineRef.current.keys())) {
+      if (!teamIds.has(id)) teamBaselineRef.current.delete(id);
+    }
+
+    const timers: number[] = [];
+    for (const list of teamLists) {
+      if (!list.team) continue;
+      const payload = buildTeamPayload(list, state.tasks);
+      const baseline = teamBaselineRef.current.get(list.id);
+      if (baseline === undefined) {
+        teamBaselineRef.current.set(list.id, payload);
+        continue;
+      }
+      if (payload === baseline) continue;
+      const team = list.team;
+      timers.push(
+        window.setTimeout(() => {
+          void pushTeamPayload(list.id, team, payload);
+        }, 1500),
+      );
+    }
+    return () => {
+      for (const timer of timers) window.clearTimeout(timer);
+    };
+  }, [state, settingsReady, pushTeamPayload]);
+
   const handleDeleteList = useCallback(() => {
     if (!viewId.startsWith("list:")) return;
-    deleteList(viewId.slice("list:".length));
+    const listId = viewId.slice("list:".length);
+    deleteList(listId);
+    teamBaselineRef.current.delete(listId);
+    setTeamStatus((prev) => {
+      if (!(listId in prev)) return prev;
+      const next = { ...prev };
+      delete next[listId];
+      return next;
+    });
     setViewId("my-day");
     setSelectedTaskId(null);
   }, [viewId, deleteList]);
@@ -593,7 +697,220 @@ function App() {
     [addList],
   );
 
+  const handleCreateTeam = useCallback(
+    async (input: NewTeamInput): Promise<NewTeamResult> => {
+      if (!state) return { error: "任务数据尚未加载" };
+      const name = input.name.trim();
+      if (!name) return { error: "请填写团队清单名称" };
+      const configError = validateGitConfig(input.remoteUrl, input.branch);
+      if (configError) return { error: configError };
+      const remoteUrl = input.remoteUrl.trim();
+      const branch = input.branch.trim() || "main";
+      const key = teamConfigKey(remoteUrl, branch);
+      if (
+        state.lists.some(
+          (list) => list.team && teamConfigKey(list.team.remoteUrl, list.team.branch) === key,
+        )
+      ) {
+        return { error: "该 Git 仓库分支已添加到团队清单中" };
+      }
+
+      const id = createId();
+      let groupId: string | undefined;
+      if (input.groupId) {
+        if (!state.teamGroups.some((group) => group.id === input.groupId)) {
+          return { error: "分组不存在" };
+        }
+        groupId = input.groupId;
+      }
+      const team: TeamConfig = { remoteUrl, branch, ...(groupId ? { groupId } : {}) };
+      try {
+        const raw = await bridge.gitPullTeamState(remoteUrl, branch);
+        let listName = name;
+        let listColor = input.color;
+        let initialTasks: TodoTask[] = [];
+        if (raw) {
+          const parsed = parseTeamPayload(raw, id, { name, color: input.color });
+          if (!parsed) return { error: "远端团队清单文件格式无法识别" };
+          listName = parsed.name;
+          listColor = parsed.color;
+          initialTasks = parsed.tasks;
+        } else {
+          const initialPayload = buildTeamPayload({ id, name, color: input.color, team }, []);
+          await bridge.gitPushTeamState(remoteUrl, branch, initialPayload);
+        }
+        addList(listName, listColor, { id, team, tasks: initialTasks });
+        teamBaselineRef.current.set(
+          id,
+          buildTeamPayload({ id, name: listName, color: listColor, team }, initialTasks),
+        );
+        setTeamStatus((prev) => ({
+          ...prev,
+          [id]: { syncing: false, lastSyncedAt: Date.now(), error: null },
+        }));
+        setNewTeamOpen(false);
+        setNewTeamGroupId(null);
+        setViewId(`list:${id}`);
+        setQuery("");
+        setSelectedTaskId(null);
+        setSidebarOpen(false);
+        setSettingsOpen(false);
+        return { error: null };
+      } catch (createError: unknown) {
+        return { error: `连接团队仓库失败：${errorMessage(createError)}` };
+      }
+    },
+    [state, addList],
+  );
+
+  const handlePullTeam = useCallback(
+    async (listId: string) => {
+      if (!state) return;
+      const list = state.lists.find((item) => item.id === listId);
+      if (!list?.team) return;
+      const { team } = list;
+      setTeamStatus((prev) => ({
+        ...prev,
+        [listId]: {
+          syncing: true,
+          lastSyncedAt: prev[listId]?.lastSyncedAt ?? null,
+          error: null,
+        },
+      }));
+      try {
+        const raw = await bridge.gitPullTeamState(team.remoteUrl, team.branch);
+        if (!raw) {
+          setTeamStatus((prev) => ({
+            ...prev,
+            [listId]: {
+              syncing: false,
+              lastSyncedAt: prev[listId]?.lastSyncedAt ?? null,
+              error: null,
+            },
+          }));
+          await pushTeamPayload(listId, team, buildTeamPayload(list, state.tasks));
+          return;
+        }
+        const parsed = parseTeamPayload(raw, listId, { name: list.name, color: list.color });
+        if (!parsed) {
+          setTeamStatus((prev) => ({
+            ...prev,
+            [listId]: {
+              syncing: false,
+              lastSyncedAt: prev[listId]?.lastSyncedAt ?? null,
+              error: "远端团队清单文件格式无法识别",
+            },
+          }));
+          return;
+        }
+        teamBaselineRef.current.set(
+          listId,
+          buildTeamPayload({ ...list, name: parsed.name, color: parsed.color }, parsed.tasks),
+        );
+        replaceTeamList(listId, parsed);
+        dismissUndo();
+        setSelectedTaskId((current) => {
+          if (!current) return current;
+          const selected = state.tasks.find((task) => task.id === current);
+          if (!selected || selected.listId !== listId) return current;
+          return parsed.tasks.some((task) => task.id === current) ? current : null;
+        });
+        setTeamStatus((prev) => ({
+          ...prev,
+          [listId]: { syncing: false, lastSyncedAt: Date.now(), error: null },
+        }));
+      } catch (pullError: unknown) {
+        setTeamStatus((prev) => ({
+          ...prev,
+          [listId]: {
+            syncing: false,
+            lastSyncedAt: prev[listId]?.lastSyncedAt ?? null,
+            error: errorMessage(pullError),
+          },
+        }));
+      }
+    },
+    [state, replaceTeamList, dismissUndo, pushTeamPayload],
+  );
+
+  const handlePushTeam = useCallback(
+    (listId: string) => {
+      if (!state) return;
+      const list = state.lists.find((item) => item.id === listId);
+      if (!list?.team) return;
+      void pushTeamPayload(listId, list.team, buildTeamPayload(list, state.tasks));
+    },
+    [state, pushTeamPayload],
+  );
+
   const handleCloseNewList = useCallback(() => setNewListOpen(false), []);
+  const handleCloseNewTeam = useCallback(() => {
+    setNewTeamOpen(false);
+    setNewTeamGroupId(null);
+  }, []);
+  const handleOpenNewTeam = useCallback(() => {
+    setNewTeamGroupId(null);
+    setNewTeamOpen(true);
+    setSidebarOpen(false);
+  }, []);
+  const handleOpenNewTeamInGroup = useCallback(
+    (groupId: string) => {
+      if (!state?.teamGroups.some((group) => group.id === groupId)) return;
+      setNewTeamGroupId(groupId);
+      setNewTeamOpen(true);
+      setSidebarOpen(false);
+    },
+    [state],
+  );
+  const openTeamGroupDialog = useCallback((dialog: TeamGroupDialogState) => {
+    setTeamGroupDialog(dialog);
+    setSidebarOpen(false);
+  }, []);
+  const handleCloseTeamGroupDialog = useCallback(() => setTeamGroupDialog(null), []);
+  const handleNewTeamGroup = useCallback(
+    () => openTeamGroupDialog({ mode: "create" }),
+    [openTeamGroupDialog],
+  );
+  const handleRenameTeamGroup = useCallback(
+    (group: TeamGroup) => openTeamGroupDialog({ mode: "rename", group }),
+    [openTeamGroupDialog],
+  );
+  const handleDeleteTeamGroup = useCallback(
+    (group: TeamGroup) => openTeamGroupDialog({ mode: "delete", group }),
+    [openTeamGroupDialog],
+  );
+  const handleCreateTeamGroup = useCallback(
+    (name: string): string | null => {
+      if (!state) return "任务数据尚未加载";
+      const trimmed = name.trim();
+      if (!trimmed) return "请填写分组名称";
+      if (state.teamGroups.some((group) => group.name === trimmed)) return "已存在同名分组";
+      return addTeamGroup(trimmed) ? null : "创建分组失败";
+    },
+    [state, addTeamGroup],
+  );
+  const handleRenameTeamGroupSubmit = useCallback(
+    (groupId: string, name: string): string | null => {
+      if (!state) return "任务数据尚未加载";
+      const trimmed = name.trim();
+      if (!trimmed) return "请填写分组名称";
+      if (!state.teamGroups.some((group) => group.id === groupId)) return "分组不存在";
+      if (
+        state.teamGroups.some((group) => group.id !== groupId && group.name === trimmed)
+      ) {
+        return "已存在同名分组";
+      }
+      renameTeamGroup(groupId, trimmed);
+      return null;
+    },
+    [state, renameTeamGroup],
+  );
+  const handleDeleteTeamGroupConfirm = useCallback(
+    (groupId: string) => {
+      deleteTeamGroup(groupId);
+    },
+    [deleteTeamGroup],
+  );
   const handleOpenSidebar = useCallback(() => setSidebarOpen(true), []);
   const handleCloseSidebar = useCallback(() => setSidebarOpen(false), []);
 
@@ -610,6 +927,23 @@ function App() {
     ? (state.tasks.find((task) => task.id === selectedTaskId) ?? null)
     : null;
   const canDeleteList = viewId.startsWith("list:") && viewId !== `list:${DEFAULT_LIST_ID}`;
+  const activeList = viewId.startsWith("list:")
+    ? (state.lists.find((list) => list.id === viewId.slice("list:".length)) ?? null)
+    : null;
+  const activeTeam = activeList?.team ?? null;
+  const activeTeamStatus = activeList ? teamStatus[activeList.id] : undefined;
+  const teamView: TeamView | null =
+    activeList && activeTeam
+      ? {
+          remoteUrl: activeTeam.remoteUrl,
+          branch: activeTeam.branch,
+          syncing: activeTeamStatus?.syncing ?? false,
+          lastSyncedAt: activeTeamStatus?.lastSyncedAt ?? null,
+          error: activeTeamStatus?.error ?? null,
+          onPull: () => void handlePullTeam(activeList.id),
+          onPush: () => handlePushTeam(activeList.id),
+        }
+      : null;
   const toastError = error ?? syncError;
   const dismissToastError = () => {
     if (error) clearError();
@@ -657,6 +991,7 @@ function App() {
       {!compactMode && (
         <Sidebar
           lists={state.lists}
+          teamGroups={state.teamGroups}
           counts={counts}
           viewId={viewId}
           query={query}
@@ -667,6 +1002,11 @@ function App() {
           onSelectView={handleSelectView}
           onQueryChange={handleQueryChange}
           onNewList={() => setNewListOpen(true)}
+          onNewTeam={handleOpenNewTeam}
+          onNewTeamInGroup={handleOpenNewTeamInGroup}
+          onNewTeamGroup={handleNewTeamGroup}
+          onRenameTeamGroup={handleRenameTeamGroup}
+          onDeleteTeamGroup={handleDeleteTeamGroup}
           onEditProfile={handleOpenProfile}
           onOpenSettings={handleOpenSettings}
           onClose={handleCloseSidebar}
@@ -699,6 +1039,7 @@ function App() {
               query={query}
               selectedTaskId={selectedTask?.id ?? null}
               canDeleteList={canDeleteList}
+              teamView={teamView}
               onOpenSidebar={handleOpenSidebar}
               onSelectTask={setSelectedTaskId}
               onAddTask={handleAddTask}
@@ -737,6 +1078,26 @@ function App() {
 
       {newListOpen && (
         <NewListDialog open={newListOpen} onClose={handleCloseNewList} onCreate={handleCreateList} />
+      )}
+
+      {newTeamOpen && (
+        <NewTeamDialog
+          open={newTeamOpen}
+          initialGroupId={newTeamGroupId}
+          onClose={handleCloseNewTeam}
+          onCreate={handleCreateTeam}
+        />
+      )}
+
+      {teamGroupDialog && (
+        <TeamGroupDialog
+          mode={teamGroupDialog.mode}
+          group={teamGroupDialog.mode === "create" ? null : teamGroupDialog.group}
+          onClose={handleCloseTeamGroupDialog}
+          onCreate={handleCreateTeamGroup}
+          onRename={handleRenameTeamGroupSubmit}
+          onDelete={handleDeleteTeamGroupConfirm}
+        />
       )}
 
       {(undo || toastError) && (

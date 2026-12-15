@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import type { ChangeEvent, FormEvent, KeyboardEvent as ReactKeyboardEvent } from "react";
 
 import { bridge } from "../bridge";
-import type { SystemInfo } from "../bridge";
+import type { GitCredentialStatus, SystemInfo } from "../bridge";
 import {
   AVATAR_COLORS,
   COMMON_FONT_FAMILIES,
@@ -23,6 +23,7 @@ import {
 } from "../settings";
 import type { AppSettings, SettingsActionResult, ThemeMode } from "../settings";
 import { readThemeImageFile } from "../themeImage";
+import { GitLoginDialog } from "./GitLoginDialog";
 import {
   CheckIcon,
   ChevronDownIcon,
@@ -84,6 +85,16 @@ interface Feedback {
 
 type BusyKind = "save" | "push" | "pull" | null;
 
+type PendingGitAction = "save" | "push" | "pull";
+
+interface GitLoginPrompt {
+  host: string;
+  remoteUrl: string;
+  username: string | null;
+  action: PendingGitAction;
+  draft: AppSettings;
+}
+
 export function SettingsPage({
   settings,
   section,
@@ -128,6 +139,7 @@ export function SettingsPage({
   const [busy, setBusy] = useState<BusyKind>(null);
   const [feedback, setFeedback] = useState<Feedback | null>(null);
   const [confirmPull, setConfirmPull] = useState(false);
+  const [loginPrompt, setLoginPrompt] = useState<GitLoginPrompt | null>(null);
   const [systemInfo, setSystemInfo] = useState<SystemInfo | null>(null);
 
   useEffect(() => {
@@ -318,6 +330,101 @@ export function SettingsPage({
     }
   }
 
+  type GitCredentialCheck =
+    | { status: "ok" }
+    | { status: "prompt"; credential: GitCredentialStatus }
+    | { status: "error"; message: string };
+
+  // 检测本机 Git 凭证：缺失时返回需要登录，非 HTTPS 协议直接给出配置提示
+  async function checkGitCredentials(remoteUrl: string): Promise<GitCredentialCheck> {
+    let credential: GitCredentialStatus;
+    try {
+      credential = await bridge.gitCheckCredentials(remoteUrl);
+    } catch {
+      // 检测失败时交由后续 Git 操作返回具体错误，避免吞掉真实原因
+      return { status: "ok" };
+    }
+    if (credential.authenticated) return { status: "ok" };
+    if (credential.protocol === "https" || credential.protocol === "http") {
+      return { status: "prompt", credential };
+    }
+    return {
+      status: "error",
+      message: credential.message ?? "未检测到本地 Git 登录凭证，请先配置登录信息",
+    };
+  }
+
+  async function executeSave(draft: AppSettings) {
+    setBusy("save");
+    setFeedback(null);
+    setConfirmPull(false);
+    const result = await onSave(draft);
+    setBusy(null);
+    applyDraft(draft);
+    showFeedback(result, "设置已保存");
+  }
+
+  async function executePush(draft: AppSettings) {
+    setBusy("push");
+    setFeedback(null);
+    setConfirmPull(false);
+    const result = await onPush(draft);
+    setBusy(null);
+    applyDraft(draft);
+    showFeedback(result, "已推送到远端");
+  }
+
+  async function executePull(draft: AppSettings) {
+    setBusy("pull");
+    setFeedback(null);
+    const result = await onPull(draft);
+    setBusy(null);
+    // 拉取后由 settings 回写生效，不能用拉取前的 draft 覆盖远端配置
+    showFeedback(result, "已从远端恢复任务数据");
+  }
+
+  // 带 Git 凭证门禁的执行入口：缺少凭证时弹出登录框，登录成功后继续原操作
+  async function runWithCredentials(
+    action: PendingGitAction,
+    draft: AppSettings,
+    run: (draft: AppSettings) => Promise<void>,
+  ) {
+    if (draft.gitRemoteUrl) {
+      setBusy(action);
+      const check = await checkGitCredentials(draft.gitRemoteUrl);
+      setBusy(null);
+      if (check.status === "error") {
+        setFeedback({ kind: "error", text: check.message });
+        return;
+      }
+      if (check.status === "prompt") {
+        setFeedback(null);
+        setLoginPrompt({
+          host: check.credential.host,
+          remoteUrl: draft.gitRemoteUrl,
+          username: check.credential.username,
+          action,
+          draft,
+        });
+        return;
+      }
+    }
+    await run(draft);
+  }
+
+  function handleLoginSuccess() {
+    const prompt = loginPrompt;
+    if (!prompt) return;
+    setLoginPrompt(null);
+    if (prompt.action === "save") {
+      void executeSave(prompt.draft);
+    } else if (prompt.action === "push") {
+      void executePush(prompt.draft);
+    } else {
+      void executePull(prompt.draft);
+    }
+  }
+
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (busy) return;
@@ -334,13 +441,7 @@ export function SettingsPage({
         return;
       }
     }
-    setBusy("save");
-    setFeedback(null);
-    setConfirmPull(false);
-    const result = await onSave(draft);
-    setBusy(null);
-    applyDraft(draft);
-    showFeedback(result, "设置已保存");
+    await runWithCredentials("save", draft, executeSave);
   }
 
   async function handlePush() {
@@ -356,13 +457,7 @@ export function SettingsPage({
       setFeedback({ kind: "error", text: dataDirError });
       return;
     }
-    setBusy("push");
-    setFeedback(null);
-    setConfirmPull(false);
-    const result = await onPush(draft);
-    setBusy(null);
-    applyDraft(draft);
-    showFeedback(result, "已推送到远端");
+    await runWithCredentials("push", draft, executePush);
   }
 
   async function handlePull() {
@@ -384,12 +479,7 @@ export function SettingsPage({
       return;
     }
     setConfirmPull(false);
-    setBusy("pull");
-    setFeedback(null);
-    const result = await onPull(draft);
-    setBusy(null);
-    // 拉取后由 settings 回写生效，不能用拉取前的 draft 覆盖远端配置
-    showFeedback(result, "已从远端恢复任务数据");
+    await runWithCredentials("pull", draft, executePull);
   }
 
   async function handleImagePick(event: ChangeEvent<HTMLInputElement>) {
@@ -1456,6 +1546,16 @@ export function SettingsPage({
           </div>
         </div>
       </div>
+
+      {loginPrompt && (
+        <GitLoginDialog
+          remoteUrl={loginPrompt.remoteUrl}
+          host={loginPrompt.host}
+          initialUsername={loginPrompt.username}
+          onClose={() => setLoginPrompt(null)}
+          onSuccess={handleLoginSuccess}
+        />
+      )}
 
       {lightboxImage && (
         <div

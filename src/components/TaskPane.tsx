@@ -12,6 +12,7 @@ import {
   ChevronDownIcon,
   ChevronRightIcon,
   FocusIcon,
+  GitBranchIcon,
   ListIcon,
   MenuIcon,
   PlusIcon,
@@ -88,12 +89,40 @@ function AddTaskRow({ resetKey, onAdd }: AddTaskRowProps) {
   );
 }
 
+export interface TeamView {
+  remoteUrl: string;
+  branch: string;
+  syncing: boolean;
+  lastSyncedAt: number | null;
+  error: string | null;
+  onPull: () => void;
+  onPush: () => void;
+}
+
+function formatRemoteLabel(remoteUrl: string): string {
+  return remoteUrl.replace(/^(https?:\/\/|ssh:\/\/|git@)/, "").replace(/\.git$/, "");
+}
+
+function formatSyncClock(timestamp: number): string {
+  const date = new Date(timestamp);
+  const pad = (value: number) => String(value).padStart(2, "0");
+  return `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
+}
+
+function syncStatusText(teamView: TeamView): string {
+  if (teamView.syncing) return "正在同步…";
+  if (teamView.error) return `同步失败：${teamView.error}`;
+  if (teamView.lastSyncedAt) return `已同步 · ${formatSyncClock(teamView.lastSyncedAt)}`;
+  return "本地已加载";
+}
+
 interface TaskPaneProps {
   state: TodoState;
   viewId: ViewId;
   query: string;
   selectedTaskId: string | null;
   canDeleteList: boolean;
+  teamView: TeamView | null;
   onOpenSidebar: () => void;
   onSelectTask: (id: string) => void;
   onAddTask: (title: string) => void;
@@ -111,6 +140,7 @@ export function TaskPane({
   query,
   selectedTaskId,
   canDeleteList,
+  teamView,
   onOpenSidebar,
   onSelectTask,
   onAddTask,
@@ -167,6 +197,8 @@ export function TaskPane({
   }, [state.tasks, viewId, searching]);
 
   const isList = viewId.startsWith("list:");
+  const isTeamList = teamView !== null;
+  const deleteConfirmText = isTeamList ? "从本地移除该团队清单？" : "删除该列表及其任务？";
   const showAddRow = !searching && (isList || viewId === "my-day" || viewId === "important");
   const showListBadge = searching || viewId === "all";
   const canDrag = !searching && viewId !== "planned";
@@ -245,6 +277,11 @@ export function TaskPane({
     if (viewId === "planned") return <CalendarIcon size={24} className="pane-title-icon" />;
     if (viewId === "all") return <ListIcon size={24} className="pane-title-icon" />;
     const list = listMap.get(viewId.slice("list:".length));
+    if (list?.team) {
+      return (
+        <GitBranchIcon size={24} className="pane-title-icon" style={{ color: list.color }} />
+      );
+    }
     return (
       <TasksIcon
         size={24}
@@ -323,7 +360,7 @@ export function TaskPane({
           !searching &&
           (confirmDelete ? (
             <div className="delete-confirm" role="group" aria-label="确认删除列表">
-              <span>删除该列表及其任务？</span>
+              <span>{deleteConfirmText}</span>
               <button
                 type="button"
                 className="btn btn--danger btn--small"
@@ -347,13 +384,59 @@ export function TaskPane({
               type="button"
               className="icon-button pane-delete"
               onClick={() => setConfirmDelete(true)}
-              aria-label="删除列表"
-              title="删除列表"
+              aria-label={isTeamList ? "移除团队清单" : "删除列表"}
+              title={isTeamList ? "移除团队清单" : "删除列表"}
             >
               <TrashIcon size={18} />
             </button>
           ))}
       </header>
+
+      {teamView && !searching && (
+        <div
+          className={`team-sync-bar${teamView.error ? " team-sync-bar--error" : ""}`}
+          role="group"
+          aria-label="团队 Git 同步"
+        >
+          <span className="team-sync-bar__icon" aria-hidden="true">
+            <GitBranchIcon size={16} />
+          </span>
+          <div className="team-sync-bar__info">
+            <span className="team-sync-bar__repo" title={teamView.remoteUrl}>
+              {formatRemoteLabel(teamView.remoteUrl)}
+            </span>
+            <span className="team-sync-bar__branch" title={`分支 ${teamView.branch}`}>
+              {teamView.branch}
+            </span>
+          </div>
+          <span
+            className="team-sync-bar__status"
+            role="status"
+            title={teamView.error ?? undefined}
+          >
+            {teamView.syncing && <span className="team-sync-bar__spinner" aria-hidden="true" />}
+            <span className="team-sync-bar__status-text">{syncStatusText(teamView)}</span>
+          </span>
+          <div className="team-sync-bar__actions">
+            <button
+              type="button"
+              className="btn btn--ghost btn--small"
+              onClick={teamView.onPull}
+              disabled={teamView.syncing}
+            >
+              拉取
+            </button>
+            <button
+              type="button"
+              className="btn btn--ghost btn--small"
+              onClick={teamView.onPush}
+              disabled={teamView.syncing}
+            >
+              推送
+            </button>
+          </div>
+        </div>
+      )}
 
       <div className="task-pane__body" ref={bodyRef}>
         {showAddRow && <AddTaskRow resetKey={`${viewId}:${query}`} onAdd={onAddTask} />}

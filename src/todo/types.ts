@@ -29,16 +29,34 @@ export interface TodoTask {
   completedAt: number | null;
 }
 
+export interface TeamGroup {
+  id: string;
+  name: string;
+}
+
+export interface TeamConfig {
+  /** 团队任务清单对应的 Git 仓库地址 */
+  remoteUrl: string;
+  /** 团队任务清单所在分支 */
+  branch: string;
+  /** 所属团队分组 id；未设置表示未分组 */
+  groupId?: string;
+}
+
 export interface TodoList {
   id: string;
   name: string;
   /** 列表主题色（十六进制） */
   color: string;
+  /** 团队任务清单的 Git 仓库配置；个人列表不设置 */
+  team?: TeamConfig;
 }
 
 export interface TodoState {
   lists: TodoList[];
   tasks: TodoTask[];
+  /** 团队任务清单分组 */
+  teamGroups: TeamGroup[];
 }
 
 export type SmartViewId = "my-day" | "important" | "planned" | "all";

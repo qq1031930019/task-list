@@ -190,5 +190,5 @@ export function createSeedState(): TodoState {
     },
   ];
 
-  return { lists, tasks };
+  return { lists, tasks, teamGroups: [] };
 }
