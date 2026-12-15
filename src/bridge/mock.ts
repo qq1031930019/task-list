@@ -1,0 +1,208 @@
+/**
+ * 浏览器模拟层：`npm run dev` 直接用浏览器打开时没有 Rust 进程，
+ * 这里按同样的命令签名返回假数据，保证 UI 与类型契约仍可调试。
+ */
+import type { NativeArgs, NativeCommandName, NativeResult, TickPayload } from "./types";
+
+type TickListener = (payload: TickPayload) => void;
+
+const tickListeners = new Set<TickListener>();
+
+function emitTick(payload: TickPayload): void {
+  for (const listener of tickListeners) {
+    listener(payload);
+  }
+}
+
+/** 与 `bridge.onTick` 相同的订阅语义，返回取消订阅函数 */
+export function mockOnTick(listener: TickListener): () => void {
+  tickListeners.add(listener);
+  return () => {
+    tickListeners.delete(listener);
+  };
+}
+
+const TODO_STORAGE_KEY = "task-list.todo-state";
+const SETTINGS_STORAGE_KEY = "task-list.settings";
+
+/** 把旧项目名 dev-box.* 的浏览器本地存储迁移到 task-list.*，避免预览数据丢失 */
+function migrateLegacyStorage(): void {
+  try {
+    const legacyKeys: string[] = [];
+    for (let i = 0; i < window.localStorage.length; i += 1) {
+      const key = window.localStorage.key(i);
+      if (key && key.startsWith("dev-box.")) legacyKeys.push(key);
+    }
+    for (const legacyKey of legacyKeys) {
+      const nextKey = legacyKey.replace(/^dev-box\./, "task-list.");
+      const value = window.localStorage.getItem(legacyKey);
+      if (value !== null && window.localStorage.getItem(nextKey) === null) {
+        window.localStorage.setItem(nextKey, value);
+      }
+    }
+  } catch {
+    // 存储不可用时忽略迁移
+  }
+}
+
+migrateLegacyStorage();
+
+function isAbsolutePath(dir: string): boolean {
+  return dir.startsWith("/") || /^[A-Za-z]:[\\/]/.test(dir);
+}
+
+/** 根据已保存设置中的 dataDir 推导浏览器模拟存储 key */
+function activeTodoStorageKey(): string {
+  try {
+    const raw = window.localStorage.getItem(SETTINGS_STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as { dataDir?: unknown };
+      if (typeof parsed.dataDir === "string" && parsed.dataDir.trim()) {
+        return `${TODO_STORAGE_KEY}:${parsed.dataDir.trim()}`;
+      }
+    }
+  } catch {
+    // 设置损坏时回退默认存储 key
+  }
+  return TODO_STORAGE_KEY;
+}
+
+function validateGitConfig(remoteUrl: string, branch: string): void {
+  const url = remoteUrl.trim();
+  if (!url) throw "Git 仓库地址不能为空";
+  const allowed = ["https://", "http://", "ssh://", "git@", "file://"];
+  if (url.startsWith("-") || /\s/.test(url) || !allowed.some((prefix) => url.startsWith(prefix))) {
+    throw "Git 仓库地址格式无效";
+  }
+  const b = branch.trim();
+  if (!b) throw "分支名不能为空";
+  if (b.startsWith("-") || b.startsWith("/") || b.includes("..") || /[\s~^:\\]/.test(b)) {
+    throw "分支名包含无效字符";
+  }
+}
+
+function gitRemoteKey(remoteUrl: string, branch: string): string {
+  return `task-list.git-remote:${remoteUrl.trim()}#${branch.trim()}`;
+}
+
+type MockHandlers = {
+  [K in NativeCommandName]: (args: NativeArgs<K>) => Promise<NativeResult<K>>;
+};
+
+const handlers: MockHandlers = {
+  greet: async ({ name }) => {
+    const trimmed = name.trim();
+    if (trimmed.length === 0) {
+      // 故意和 Rust 一样 reject 一个字符串，用来验证错误归一逻辑
+      throw "name 不能为空";
+    }
+    return `你好，${trimmed}！（浏览器模拟数据）`;
+  },
+
+  system_info: async () => ({
+    appName: "任务清单（浏览器预览）",
+    appVersion: "0.1.0",
+    os: navigator.platform || "browser",
+    arch: "unknown",
+    family: "web",
+    hostname: window.location.hostname || null,
+    pid: 0,
+  }),
+
+  sum_numbers: async ({ values }) => {
+    if (values.length > 10_000) {
+      throw "values 最多 10000 个";
+    }
+    return values.reduce((total, value) => total + value, 0);
+  },
+
+  start_ticker: async ({ intervalMs, times }) => {
+    if (times <= 0 || times > 1_000) {
+      throw "times 必须在 1..=1000 之间";
+    }
+    const interval = Math.min(Math.max(intervalMs, 50), 5_000);
+
+    let seq = 0;
+    const timer = window.setInterval(() => {
+      seq += 1;
+      emitTick({ seq, total: times, tsMs: Date.now() });
+      if (seq >= times) {
+        window.clearInterval(timer);
+      }
+    }, interval);
+
+    return null;
+  },
+
+  load_todo_state: async () => {
+    try {
+      return window.localStorage.getItem(activeTodoStorageKey());
+    } catch {
+      return null;
+    }
+  },
+
+  save_todo_state: async ({ stateJson }) => {
+    try {
+      window.localStorage.setItem(activeTodoStorageKey(), stateJson);
+    } catch {
+      throw "浏览器本地存储写入失败";
+    }
+    return null;
+  },
+
+  load_app_settings: async () => {
+    try {
+      return window.localStorage.getItem(SETTINGS_STORAGE_KEY);
+    } catch {
+      return null;
+    }
+  },
+
+  save_app_settings: async ({ settingsJson }) => {
+    try {
+      const parsed = JSON.parse(settingsJson) as { dataDir?: unknown };
+      const dir = typeof parsed.dataDir === "string" ? parsed.dataDir.trim() : "";
+      if (dir && !isAbsolutePath(dir)) {
+        throw "数据目录必须是绝对路径";
+      }
+      window.localStorage.setItem(SETTINGS_STORAGE_KEY, settingsJson);
+    } catch (error) {
+      if (typeof error === "string") throw error;
+      throw "浏览器本地存储写入失败";
+    }
+    return null;
+  },
+
+  git_pull_todo_state: async ({ remoteUrl, branch }) => {
+    validateGitConfig(remoteUrl, branch);
+    try {
+      return window.localStorage.getItem(gitRemoteKey(remoteUrl, branch));
+    } catch {
+      throw "浏览器模拟远端读取失败";
+    }
+  },
+
+  git_push_todo_state: async ({ remoteUrl, branch, stateJson }) => {
+    validateGitConfig(remoteUrl, branch);
+    try {
+      const key = gitRemoteKey(remoteUrl, branch);
+      const previous = window.localStorage.getItem(key);
+      if (previous === stateJson) {
+        return { updated: false, commit: null };
+      }
+      window.localStorage.setItem(key, stateJson);
+      return { updated: true, commit: "mock" };
+    } catch {
+      throw "浏览器模拟远端写入失败";
+    }
+  },
+};
+
+export async function mockInvoke<K extends NativeCommandName>(
+  command: K,
+  args: NativeArgs<K>,
+): Promise<NativeResult<K>> {
+  const handler = handlers[command] as (input: NativeArgs<K>) => Promise<NativeResult<K>>;
+  return handler(args);
+}

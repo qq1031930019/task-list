@@ -1,0 +1,63 @@
+/**
+ * 桥接协议：Rust 侧 DTO / 命令签名在 TypeScript 中的镜像。
+ *
+ * Rust 结构体带 `#[serde(rename_all = "camelCase")]`，所以这里字段一律 camelCase；
+ * 命令参数同理——TS 侧写 camelCase，Tauri 自动映射到 Rust 的 snake_case 形参。
+ */
+
+export interface SystemInfo {
+  appName: string;
+  appVersion: string;
+  os: string;
+  arch: string;
+  family: string;
+  hostname: string | null;
+  pid: number;
+}
+
+export interface TickPayload {
+  seq: number;
+  total: number;
+  tsMs: number;
+}
+
+export interface GitPushResult {
+  updated: boolean;
+  commit: string | null;
+}
+
+/**
+ * 命令表：key 必须与 Rust `generate_handler![]` 里的 fn 名完全一致。
+ * 新增一个原生命令 = 这里加一行 + `bridge` 门面加一个方法。
+ */
+export interface NativeCommands {
+  greet: { args: { name: string }; result: string };
+  system_info: { args: undefined; result: SystemInfo };
+  sum_numbers: { args: { values: number[] }; result: number };
+  start_ticker: { args: { intervalMs: number; times: number }; result: null };
+  /** 读取任务数据 JSON；首次启动返回 null */
+  load_todo_state: { args: undefined; result: string | null };
+  /** 整体保存任务数据 JSON（Rust 侧原子写入应用数据目录） */
+  save_todo_state: { args: { stateJson: string }; result: null };
+  /** 读取本地设置 JSON；未设置过返回 null */
+  load_app_settings: { args: undefined; result: string | null };
+  /** 保存设置 JSON（应用数据目录 settings.json） */
+  save_app_settings: { args: { settingsJson: string }; result: null };
+  /** 从 Git 远端读取 todo-state.json；远端无数据时返回 null */
+  git_pull_todo_state: { args: { remoteUrl: string; branch: string }; result: string | null };
+  /** 将当前任务数据提交并推送到 Git 远端 */
+  git_push_todo_state: {
+    args: { remoteUrl: string; branch: string; stateJson: string };
+    result: GitPushResult;
+  };
+}
+
+export type NativeCommandName = keyof NativeCommands;
+export type NativeArgs<K extends NativeCommandName> = NativeCommands[K]["args"];
+export type NativeResult<K extends NativeCommandName> = NativeCommands[K]["result"];
+
+/** 与 Rust 中 `TICK_EVENT` 保持一致 */
+export const TICK_EVENT = "bridge://tick" as const;
+
+/** 与 Rust 中 `OPEN_SETTINGS_EVENT` 保持一致 */
+export const OPEN_SETTINGS_EVENT = "app://open-settings" as const;

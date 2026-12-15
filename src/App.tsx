@@ -1,0 +1,693 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+
+import { bridge } from "./bridge";
+import { CompactTaskList } from "./components/CompactTaskList";
+import { CloseIcon } from "./components/icons";
+import { NewListDialog } from "./components/NewListDialog";
+import { SettingsPage } from "./components/SettingsPage";
+import type { SettingsSection } from "./components/SettingsPage";
+import { Sidebar } from "./components/Sidebar";
+import { TaskDetail } from "./components/TaskDetail";
+import { TaskPane } from "./components/TaskPane";
+import {
+  DEFAULT_SETTINGS,
+  normalizeSettings,
+  sanitizeSettings,
+  validateDataDir,
+  validateGitConfig,
+} from "./settings";
+import type { AppSettings, SettingsActionResult } from "./settings";
+import { DEFAULT_LIST_ID } from "./todo/seed";
+import { sanitizeState, useTodoStore } from "./todo/store";
+import type { TodoState, TodoTask, ViewId } from "./todo/types";
+import "./App.css";
+
+interface UndoState {
+  task: TodoTask;
+  index: number;
+  reopenDetail: boolean;
+}
+
+function errorMessage(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+function App() {
+  const {
+    state,
+    error,
+    clearError,
+    replaceState,
+    addTask,
+    updateTask,
+    toggleTask,
+    deleteTask,
+    restoreTask,
+    addStep,
+    updateStep,
+    deleteStep,
+    addList,
+    deleteList,
+    reorderTask,
+  } = useTodoStore();
+
+  const [viewId, setViewId] = useState<ViewId>("my-day");
+  const [query, setQuery] = useState("");
+  const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
+  const [sidebarOpen, setSidebarOpen] = useState(false);
+  const [newListOpen, setNewListOpen] = useState(false);
+  const [undo, setUndo] = useState<UndoState | null>(null);
+  const undoTimerRef = useRef<number | null>(null);
+  const pendingFocusRef = useRef<string | null>(null);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsSection, setSettingsSection] = useState<SettingsSection>("git");
+  const [compactMode, setCompactMode] = useState(false);
+  const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
+  const [settingsReady, setSettingsReady] = useState(false);
+  const [syncError, setSyncError] = useState<string | null>(null);
+  const lastSyncedJsonRef = useRef<string | null>(null);
+  const pushQueueRef = useRef<Promise<unknown>>(Promise.resolve());
+
+  useEffect(() => {
+    return () => {
+      if (undoTimerRef.current !== null) window.clearTimeout(undoTimerRef.current);
+    };
+  }, []);
+
+  // 撤销恢复后把焦点移回任务行
+  useEffect(() => {
+    const id = pendingFocusRef.current;
+    if (!id) return;
+    pendingFocusRef.current = null;
+
+    const frame = window.requestAnimationFrame(() => {
+      const row = document.querySelector<HTMLElement>(`[data-task-id="${CSS.escape(id)}"]`);
+      const target = row?.querySelector<HTMLElement>(".task-row__body") ?? row;
+      target?.focus();
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [state]);
+
+  // 启动时读取本地设置
+  useEffect(() => {
+    let cancelled = false;
+    bridge
+      .loadAppSettings()
+      .then((raw) => {
+        if (cancelled) return;
+        if (raw) {
+          try {
+            setSettings(sanitizeSettings(JSON.parse(raw)));
+          } catch {
+            // 设置文件损坏时回退到默认设置
+          }
+        }
+        setSettingsReady(true);
+      })
+      .catch((loadError: unknown) => {
+        if (cancelled) return;
+        setSyncError(errorMessage(loadError));
+        setSettingsReady(true);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // 建立本地数据与远端同步的基线，避免启动后立即推送
+  useEffect(() => {
+    if (!state || !settingsReady) return;
+    if (lastSyncedJsonRef.current === null) {
+      lastSyncedJsonRef.current = JSON.stringify(state);
+    }
+  }, [state, settingsReady]);
+
+  const counts = useMemo(() => {
+    if (!state) return null;
+    const byList: Record<string, number> = {};
+    let myDay = 0;
+    let important = 0;
+    let planned = 0;
+    let all = 0;
+
+    for (const task of state.tasks) {
+      if (task.completed) continue;
+      all += 1;
+      if (task.myDay) myDay += 1;
+      if (task.important) important += 1;
+      if (task.dueDate !== null) planned += 1;
+      byList[task.listId] = (byList[task.listId] ?? 0) + 1;
+    }
+    return { myDay, important, planned, all, byList };
+  }, [state]);
+
+  const handleSelectView = useCallback((next: ViewId) => {
+    setViewId(next);
+    setQuery("");
+    setSelectedTaskId(null);
+    setSettingsOpen(false);
+    setSidebarOpen(false);
+  }, []);
+
+  const handleQueryChange = useCallback((value: string) => {
+    setQuery(value);
+    setSelectedTaskId(null);
+  }, []);
+
+  const handleAddTask = useCallback(
+    (title: string) => {
+      if (!state) return;
+      const defaultListId =
+        state.lists.find((list) => list.id === DEFAULT_LIST_ID)?.id ?? state.lists[0]?.id;
+      if (!defaultListId) return;
+
+      if (viewId.startsWith("list:")) {
+        addTask(viewId.slice("list:".length), title);
+      } else if (viewId === "my-day") {
+        addTask(defaultListId, title, { myDay: true });
+      } else if (viewId === "important") {
+        addTask(defaultListId, title, { important: true });
+      }
+    },
+    [state, viewId, addTask],
+  );
+
+  const handleDeleteTask = useCallback(
+    (id: string) => {
+      if (!state) return;
+      const index = state.tasks.findIndex((task) => task.id === id);
+      const task = state.tasks[index];
+      if (!task) return;
+
+      const reopenDetail = selectedTaskId === id;
+      deleteTask(id);
+      setSelectedTaskId((current) => (current === id ? null : current));
+      setUndo({ task, index, reopenDetail });
+
+      if (undoTimerRef.current !== null) window.clearTimeout(undoTimerRef.current);
+      undoTimerRef.current = window.setTimeout(() => setUndo(null), 6000);
+    },
+    [state, selectedTaskId, deleteTask],
+  );
+
+  const handleUndoDelete = useCallback(() => {
+    if (!undo) return;
+    restoreTask(undo.task, undo.index);
+    pendingFocusRef.current = undo.task.id;
+    if (undo.reopenDetail) setSelectedTaskId(undo.task.id);
+    setUndo(null);
+    if (undoTimerRef.current !== null) {
+      window.clearTimeout(undoTimerRef.current);
+      undoTimerRef.current = null;
+    }
+  }, [undo, restoreTask]);
+
+  // 撤销 Toast 显示期间，Cmd/Ctrl+Z 触发撤销删除
+  useEffect(() => {
+    if (!undo) return;
+
+    function handleKeyDown(event: KeyboardEvent) {
+      if (event.defaultPrevented) return;
+      if (!(event.metaKey || event.ctrlKey) || event.altKey || event.shiftKey) return;
+      if (event.key.toLowerCase() !== "z") return;
+
+      const target = event.target;
+      if (target instanceof HTMLElement) {
+        if (target.isContentEditable) return;
+        const tag = target.tagName;
+        if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+      }
+
+      event.preventDefault();
+      handleUndoDelete();
+    }
+
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [undo, handleUndoDelete]);
+
+  const dismissUndo = useCallback(() => {
+    setUndo(null);
+    if (undoTimerRef.current !== null) {
+      window.clearTimeout(undoTimerRef.current);
+      undoTimerRef.current = null;
+    }
+  }, []);
+
+  const handleOpenSettings = useCallback(() => {
+    setSettingsOpen(true);
+    setSidebarOpen(false);
+  }, []);
+  const handleCloseSettings = useCallback(() => setSettingsOpen(false), []);
+  const handleOpenProfile = useCallback(() => {
+    setSettingsSection("profile");
+    setSettingsOpen(true);
+    setSidebarOpen(false);
+  }, []);
+
+  const handleEnterCompact = useCallback(() => {
+    setSelectedTaskId(null);
+    setSidebarOpen(false);
+    setCompactMode(true);
+  }, []);
+  const handleExitCompact = useCallback(() => {
+    setCompactMode(false);
+    // 退出后把焦点还给主任务页的精简模式按钮
+    window.requestAnimationFrame(() => {
+      document.querySelector<HTMLElement>(".pane-compact")?.focus();
+    });
+  }, []);
+
+  // 精简模式下按 Esc 退出
+  useEffect(() => {
+    if (!compactMode || settingsOpen) return;
+    function handleKeyDown(event: KeyboardEvent) {
+      if (event.key !== "Escape" || event.defaultPrevented) return;
+      event.preventDefault();
+      handleExitCompact();
+    }
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [compactMode, settingsOpen, handleExitCompact]);
+
+  // 原生菜单「设置…」与 Cmd/Ctrl+, 打开设置页
+  useEffect(() => {
+    let disposed = false;
+    let unlisten: (() => void) | null = null;
+
+    bridge
+      .onOpenSettings(handleOpenSettings)
+      .then((off) => {
+        if (disposed) off();
+        else unlisten = off;
+      })
+      .catch(() => {
+        // 事件订阅失败不影响页面内入口
+      });
+
+    function handleKeyDown(event: KeyboardEvent) {
+      if (!(event.metaKey || event.ctrlKey) || event.altKey || event.shiftKey) return;
+      if (event.key !== ",") return;
+      event.preventDefault();
+      handleOpenSettings();
+    }
+
+    window.addEventListener("keydown", handleKeyDown);
+    return () => {
+      disposed = true;
+      unlisten?.();
+      window.removeEventListener("keydown", handleKeyDown);
+    };
+  }, [handleOpenSettings]);
+
+  // 串行化推送请求，避免并发操作同一个 Git 缓存仓库
+  const pushState = useCallback((config: AppSettings, stateJson: string) => {
+    const run = pushQueueRef.current.then(() =>
+      bridge.gitPushTodoState(config.gitRemoteUrl, config.gitBranch, stateJson),
+    );
+    pushQueueRef.current = run.catch(() => undefined);
+    return run;
+  }, []);
+
+  // 切换数据目录失败时回滚设置文件中的 dataDir，避免后续读写落到异常目录
+  const revertDataDir = useCallback(
+    async (config: AppSettings, previousDataDir: string) => {
+      try {
+        await bridge.saveAppSettings(
+          JSON.stringify({ ...config, dataDir: previousDataDir }),
+        );
+      } catch {
+        // 回滚失败时保持现有文件，由后续保存覆盖
+      }
+    },
+    [],
+  );
+
+  // 切换本地数据目录后：优先加载新目录里的任务数据，没有则把当前数据写入新目录
+  const syncDataDir = useCallback(
+    async (
+      config: AppSettings,
+      previousDataDir: string,
+    ): Promise<{ error: string | null; message: string | null; stateJson: string | null }> => {
+      if (!state) return { error: null, message: null, stateJson: null };
+      const currentJson = JSON.stringify(state);
+      if (config.dataDir === previousDataDir) {
+        return { error: null, message: null, stateJson: currentJson };
+      }
+
+      try {
+        const raw = await bridge.loadTodoState();
+        if (raw) {
+          let next: TodoState | null = null;
+          try {
+            next = sanitizeState(JSON.parse(raw));
+          } catch {
+            next = null;
+          }
+          if (!next) {
+            await revertDataDir(config, previousDataDir);
+            return {
+              error: "新数据目录中的任务数据格式无法识别，已保留原数据目录",
+              message: null,
+              stateJson: null,
+            };
+          }
+          const nextJson = JSON.stringify(next);
+          lastSyncedJsonRef.current = nextJson;
+          replaceState(next);
+          dismissUndo();
+          pendingFocusRef.current = null;
+          setSelectedTaskId(null);
+          setQuery("");
+          return {
+            error: null,
+            message: "已切换到新数据目录并加载其中的任务数据",
+            stateJson: nextJson,
+          };
+        }
+        await bridge.saveTodoState(currentJson);
+        return {
+          error: null,
+          message: "已切换到新数据目录并写入当前任务数据",
+          stateJson: currentJson,
+        };
+      } catch (dirError: unknown) {
+        await revertDataDir(config, previousDataDir);
+        return {
+          error: `切换数据目录失败：${errorMessage(dirError)}，已保留原数据目录`,
+          message: null,
+          stateJson: null,
+        };
+      }
+    },
+    [state, replaceState, dismissUndo, revertDataDir],
+  );
+
+  const handleSaveSettings = useCallback(
+    async (draft: AppSettings): Promise<SettingsActionResult> => {
+      const next = normalizeSettings(draft);
+      const dataDirError = validateDataDir(next.dataDir);
+      if (dataDirError) return { error: dataDirError, message: null };
+      try {
+        await bridge.saveAppSettings(JSON.stringify(next));
+      } catch (saveError: unknown) {
+        return { error: `保存设置失败：${errorMessage(saveError)}`, message: null };
+      }
+      const switched = await syncDataDir(next, settings.dataDir);
+      if (switched.error) {
+        setSettings({ ...next, dataDir: settings.dataDir });
+        return { error: switched.error, message: null };
+      }
+      setSettings(next);
+      setSyncError(null);
+      return {
+        error: null,
+        message: switched.message ? `设置已保存，${switched.message}` : "设置已保存",
+      };
+    },
+    [settings.dataDir, syncDataDir],
+  );
+
+  const handlePushRemote = useCallback(
+    async (draft: AppSettings): Promise<SettingsActionResult> => {
+      const config = normalizeSettings(draft);
+      const configError = validateGitConfig(config.gitRemoteUrl, config.gitBranch);
+      if (configError) return { error: configError, message: null };
+      const dataDirError = validateDataDir(config.dataDir);
+      if (dataDirError) return { error: dataDirError, message: null };
+      if (!state) return { error: "任务数据尚未加载", message: null };
+
+      try {
+        await bridge.saveAppSettings(JSON.stringify(config));
+      } catch (saveError: unknown) {
+        return { error: `保存设置失败：${errorMessage(saveError)}`, message: null };
+      }
+
+      const switched = await syncDataDir(config, settings.dataDir);
+      if (switched.error) {
+        setSettings({ ...config, dataDir: settings.dataDir });
+        return { error: switched.error, message: null };
+      }
+
+      const stateJson = switched.stateJson ?? JSON.stringify(state);
+      try {
+        const result = await pushState(config, stateJson);
+        lastSyncedJsonRef.current = stateJson;
+        setSettings(config);
+        setSyncError(null);
+        return { error: null, message: result.updated ? "已推送到远端" : "远端数据已是最新" };
+      } catch (pushError: unknown) {
+        setSettings(config);
+        return { error: `推送失败：${errorMessage(pushError)}`, message: null };
+      }
+    },
+    [state, pushState, settings.dataDir, syncDataDir],
+  );
+
+  const handlePullRemote = useCallback(
+    async (draft: AppSettings): Promise<SettingsActionResult> => {
+      const config = normalizeSettings(draft);
+      const configError = validateGitConfig(config.gitRemoteUrl, config.gitBranch);
+      if (configError) return { error: configError, message: null };
+      const dataDirError = validateDataDir(config.dataDir);
+      if (dataDirError) return { error: dataDirError, message: null };
+
+      try {
+        await bridge.saveAppSettings(JSON.stringify(config));
+      } catch (saveError: unknown) {
+        return { error: `保存设置失败：${errorMessage(saveError)}`, message: null };
+      }
+
+      const switched = await syncDataDir(config, settings.dataDir);
+      if (switched.error) {
+        setSettings({ ...config, dataDir: settings.dataDir });
+        return { error: switched.error, message: null };
+      }
+
+      try {
+        const raw = await bridge.gitPullTodoState(config.gitRemoteUrl, config.gitBranch);
+        setSettings(config);
+        if (!raw) return { error: null, message: "远端仓库暂无任务数据，请先推送当前数据" };
+
+        let next: TodoState | null = null;
+        try {
+          next = sanitizeState(JSON.parse(raw));
+        } catch {
+          next = null;
+        }
+        if (!next) return { error: "远端任务数据格式无法识别", message: null };
+
+        lastSyncedJsonRef.current = JSON.stringify(next);
+        replaceState(next);
+        dismissUndo();
+        pendingFocusRef.current = null;
+        setSelectedTaskId(null);
+        setQuery("");
+        setSyncError(null);
+        return { error: null, message: "已从远端恢复任务数据" };
+      } catch (pullError: unknown) {
+        setSettings(config);
+        return { error: `拉取失败：${errorMessage(pullError)}`, message: null };
+      }
+    },
+    [replaceState, dismissUndo, settings.dataDir, syncDataDir],
+  );
+
+  // 开启自动同步后，本地数据变化时延迟推送
+  useEffect(() => {
+    if (!state || !settingsReady) return;
+    if (!settings.gitRemoteUrl || !settings.autoSync) return;
+
+    const stateJson = JSON.stringify(state);
+    if (lastSyncedJsonRef.current === null) {
+      lastSyncedJsonRef.current = stateJson;
+      return;
+    }
+    if (stateJson === lastSyncedJsonRef.current) return;
+
+    const timer = window.setTimeout(() => {
+      pushState(settings, stateJson)
+        .then(() => {
+          lastSyncedJsonRef.current = stateJson;
+          setSyncError(null);
+        })
+        .catch((pushError: unknown) => {
+          setSyncError(`自动同步失败：${errorMessage(pushError)}`);
+        });
+    }, 1500);
+    return () => window.clearTimeout(timer);
+  }, [state, settings, settingsReady, pushState]);
+
+  const handleDeleteList = useCallback(() => {
+    if (!viewId.startsWith("list:")) return;
+    deleteList(viewId.slice("list:".length));
+    setViewId("my-day");
+    setSelectedTaskId(null);
+  }, [viewId, deleteList]);
+
+  const handleCreateList = useCallback(
+    (name: string, color: string) => {
+      const list = addList(name, color);
+      if (!list) return;
+      setNewListOpen(false);
+      setViewId(`list:${list.id}`);
+      setQuery("");
+      setSelectedTaskId(null);
+    },
+    [addList],
+  );
+
+  const handleCloseNewList = useCallback(() => setNewListOpen(false), []);
+  const handleOpenSidebar = useCallback(() => setSidebarOpen(true), []);
+  const handleCloseSidebar = useCallback(() => setSidebarOpen(false), []);
+
+  if (!state || !counts) {
+    return (
+      <div className="boot" role="status">
+        <span className="boot__spinner" aria-hidden="true" />
+        正在加载任务…
+      </div>
+    );
+  }
+
+  const selectedTask = selectedTaskId
+    ? (state.tasks.find((task) => task.id === selectedTaskId) ?? null)
+    : null;
+  const canDeleteList = viewId.startsWith("list:") && viewId !== `list:${DEFAULT_LIST_ID}`;
+  const toastError = error ?? syncError;
+  const dismissToastError = () => {
+    if (error) clearError();
+    if (syncError) setSyncError(null);
+  };
+
+  return (
+    <div className={`app-shell${compactMode ? " app-shell--compact" : ""}`}>
+      {!compactMode && (
+        <Sidebar
+          lists={state.lists}
+          counts={counts}
+          viewId={viewId}
+          query={query}
+          open={sidebarOpen}
+          settingsActive={settingsOpen}
+          profile={settings}
+          gitBranch={settings.gitRemoteUrl ? settings.gitBranch : null}
+          onSelectView={handleSelectView}
+          onQueryChange={handleQueryChange}
+          onNewList={() => setNewListOpen(true)}
+          onEditProfile={handleOpenProfile}
+          onOpenSettings={handleOpenSettings}
+          onClose={handleCloseSidebar}
+        />
+      )}
+
+      <main className="main">
+        {settingsOpen ? (
+          <SettingsPage
+            settings={settings}
+            section={settingsSection}
+            onSectionChange={setSettingsSection}
+            onBack={handleCloseSettings}
+            onSave={handleSaveSettings}
+            onPush={handlePushRemote}
+            onPull={handlePullRemote}
+          />
+        ) : compactMode ? (
+          <CompactTaskList
+            state={state}
+            viewId={viewId}
+            onToggleTask={toggleTask}
+            onExit={handleExitCompact}
+          />
+        ) : (
+          <>
+            <TaskPane
+              state={state}
+              viewId={viewId}
+              query={query}
+              selectedTaskId={selectedTask?.id ?? null}
+              canDeleteList={canDeleteList}
+              onOpenSidebar={handleOpenSidebar}
+              onSelectTask={setSelectedTaskId}
+              onAddTask={handleAddTask}
+              onToggleTask={toggleTask}
+              onUpdateTask={updateTask}
+              onDeleteTask={handleDeleteTask}
+              onDeleteList={handleDeleteList}
+              onReorderTask={reorderTask}
+              onEnterCompact={handleEnterCompact}
+            />
+
+            {selectedTask && (
+              <>
+                <button
+                  type="button"
+                  className="detail-backdrop"
+                  aria-label="关闭任务详情"
+                  onClick={() => setSelectedTaskId(null)}
+                />
+                <TaskDetail
+                  task={selectedTask}
+                  lists={state.lists}
+                  onClose={() => setSelectedTaskId(null)}
+                  onUpdate={(patch) => updateTask(selectedTask.id, patch)}
+                  onToggle={() => toggleTask(selectedTask.id)}
+                  onDelete={() => handleDeleteTask(selectedTask.id)}
+                  onAddStep={(title) => addStep(selectedTask.id, title)}
+                  onUpdateStep={(stepId, patch) => updateStep(selectedTask.id, stepId, patch)}
+                  onDeleteStep={(stepId) => deleteStep(selectedTask.id, stepId)}
+                />
+              </>
+            )}
+          </>
+        )}
+      </main>
+
+      {newListOpen && (
+        <NewListDialog open={newListOpen} onClose={handleCloseNewList} onCreate={handleCreateList} />
+      )}
+
+      {(undo || toastError) && (
+        <div className="toast-region">
+          {undo && (
+            <div className="toast" role="status">
+              <span className="toast__message">已删除“{undo.task.title}”</span>
+              <button
+                type="button"
+                className="toast__action"
+                onClick={handleUndoDelete}
+                aria-keyshortcuts="Meta+Z Control+Z"
+                title="撤销删除（⌘Z / Ctrl+Z）"
+              >
+                撤销
+              </button>
+              <button
+                type="button"
+                className="toast__close"
+                onClick={dismissUndo}
+                aria-label="关闭提示"
+              >
+                <CloseIcon size={14} />
+              </button>
+            </div>
+          )}
+          {toastError && (
+            <div className="toast toast--error" role="alert">
+              <span className="toast__message">{toastError}</span>
+              <button
+                type="button"
+                className="toast__close"
+                onClick={dismissToastError}
+                aria-label="关闭提示"
+              >
+                <CloseIcon size={14} />
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+export default App;
