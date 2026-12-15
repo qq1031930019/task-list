@@ -1,21 +1,26 @@
-import { useEffect, useMemo, useRef } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 
+import { bridge } from "../bridge";
 import { resolveViewTitle, selectTasks } from "../todo/selectors";
 import type { TodoState, TodoTask, ViewId } from "../todo/types";
 import { describeDue } from "../todo/utils";
-import { CheckIcon, CloseIcon, StarIcon } from "./icons";
+import { CheckIcon, StarIcon } from "./icons";
 
 interface CompactTaskListProps {
   state: TodoState;
   viewId: ViewId;
   onToggleTask: (id: string) => void;
-  onExit: () => void;
 }
 
-/** 精简模式：仅展示当前视图的待办任务，支持勾选完成与 Esc 退出 */
-export function CompactTaskList({ state, viewId, onToggleTask, onExit }: CompactTaskListProps) {
+/** 鼠标进入精简窗口后延迟显示底部退出提示 */
+const EXIT_HINT_DELAY_MS = 1200;
+
+/** 精简模式：只保留当前视图的待办任务列表，支持勾选完成与 Esc 退出 */
+export function CompactTaskList({ state, viewId, onToggleTask }: CompactTaskListProps) {
   const rootRef = useRef<HTMLElement>(null);
   const pendingFocusIndexRef = useRef<number | null>(null);
+  const hintTimerRef = useRef<number | null>(null);
+  const [hintVisible, setHintVisible] = useState(false);
   const { active } = useMemo(() => selectTasks(state, viewId, ""), [state, viewId]);
   const title = resolveViewTitle(state, viewId);
 
@@ -23,7 +28,31 @@ export function CompactTaskList({ state, viewId, onToggleTask, onExit }: Compact
     rootRef.current?.focus();
   }, []);
 
-  // 完成任务后焦点移到原位置的下一条任务，没有剩余任务时落到退出按钮
+  useEffect(() => {
+    return () => {
+      if (hintTimerRef.current !== null) {
+        window.clearTimeout(hintTimerRef.current);
+      }
+    };
+  }, []);
+
+  function scheduleExitHint() {
+    if (hintTimerRef.current !== null || hintVisible) return;
+    hintTimerRef.current = window.setTimeout(() => {
+      hintTimerRef.current = null;
+      setHintVisible(true);
+    }, EXIT_HINT_DELAY_MS);
+  }
+
+  function hideExitHint() {
+    if (hintTimerRef.current !== null) {
+      window.clearTimeout(hintTimerRef.current);
+      hintTimerRef.current = null;
+    }
+    setHintVisible(false);
+  }
+
+  // 完成任务后焦点移到原位置的下一条任务，没有剩余任务时落回列表容器
   useEffect(() => {
     const index = pendingFocusIndexRef.current;
     if (index === null) return;
@@ -32,7 +61,7 @@ export function CompactTaskList({ state, viewId, onToggleTask, onExit }: Compact
     const target =
       buttons && buttons.length > 0
         ? buttons[Math.min(index, buttons.length - 1)]
-        : rootRef.current?.querySelector<HTMLElement>(".compact-view__exit");
+        : rootRef.current;
     target?.focus();
   }, [active]);
 
@@ -47,49 +76,35 @@ export function CompactTaskList({ state, viewId, onToggleTask, onExit }: Compact
       className="compact-view"
       aria-label={`精简模式 · ${title}`}
       tabIndex={-1}
+      onPointerEnter={scheduleExitHint}
+      onPointerLeave={hideExitHint}
     >
+      <div
+        className="compact-view__drag"
+        aria-hidden="true"
+        onMouseDown={(event) => {
+          if (event.button !== 0) return;
+          event.preventDefault();
+          void bridge.startMainWindowDrag().catch(() => {});
+        }}
+      />
       <div className="compact-view__inner">
-        <header className="compact-view__header">
-          <div>
-            <p className="compact-view__eyebrow">精简模式</p>
-            <h1 className="compact-view__title">{title}</h1>
-          </div>
-          <button type="button" className="btn btn--ghost compact-view__exit" onClick={onExit}>
-            <CloseIcon size={15} />
-            <span>退出</span>
-          </button>
-        </header>
-
-        <p className="compact-view__summary" role="status">
-          {active.length > 0
-            ? `还有 ${active.length} 项待办，点击左侧圆圈完成任务`
-            : "当前没有待办任务"}
-        </p>
-
-        {active.length > 0 ? (
-          <ul className="compact-list">
-            {active.map((task, index) => (
-              <CompactRow
-                key={task.id}
-                task={task}
-                onComplete={() => handleComplete(task, index)}
-              />
-            ))}
-          </ul>
-        ) : (
-          <div className="compact-empty">
-            <span className="compact-empty__icon" aria-hidden="true">
-              <CheckIcon size={28} />
-            </span>
-            <h2>全部完成</h2>
-            <p>当前视图里的待办任务都已完成，可以退出精简模式继续安排下一项。</p>
-          </div>
-        )}
-
-        <p className="compact-view__hint">
-          <kbd>Esc</kbd>退出精简模式
-        </p>
+        <ul className="compact-list" aria-label={`${title} 待办任务`}>
+          {active.map((task, index) => (
+            <CompactRow
+              key={task.id}
+              task={task}
+              onComplete={() => handleComplete(task, index)}
+            />
+          ))}
+        </ul>
       </div>
+      <p
+        className={`compact-view__footer${hintVisible ? " compact-view__footer--visible" : ""}`}
+        role="note"
+      >
+        按 <kbd>Esc</kbd> 退出精简模式
+      </p>
     </section>
   );
 }

@@ -66,6 +66,9 @@ export const bridge = {
   saveAppSettings: (settingsJson: string) =>
     callCommand("save_app_settings", { settingsJson }),
   listSystemFonts: () => callCommand("list_system_fonts", undefined),
+  setCompactWindowMode: (enabled: boolean) =>
+    callCommand("set_compact_window_mode", { enabled }),
+  startMainWindowDrag: () => callCommand("start_main_window_drag", undefined),
   gitPullTodoState: (remoteUrl: string, branch: string) =>
     callCommand("git_pull_todo_state", { remoteUrl, branch }),
   gitPullAppSettings: (remoteUrl: string, branch: string) =>

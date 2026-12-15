@@ -166,6 +166,10 @@ const handlers: MockHandlers = {
     pid: 0,
   }),
 
+  set_compact_window_mode: async () => null,
+
+  start_main_window_drag: async () => null,
+
   sum_numbers: async ({ values }) => {
     if (values.length > 10_000) {
       throw "values 最多 10000 个";

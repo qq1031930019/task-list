@@ -114,6 +114,7 @@ function App() {
   const teamRevisionRef = useRef<Map<string, { key: string; commit: string }>>(new Map());
   const checkInFlightRef = useRef<Set<string>>(new Set());
   const remoteCheckQueueRef = useRef<Promise<unknown>>(Promise.resolve());
+  const compactWindowAppliedRef = useRef(false);
 
   useEffect(() => {
     return () => {
@@ -129,6 +130,14 @@ function App() {
   useEffect(() => {
     settingsRef.current = settings;
   }, [settings]);
+
+  // 精简模式隐藏原生标题栏，同时保留窗口最小化与拖动能力；打开设置页时恢复标题栏
+  useEffect(() => {
+    const active = compactMode && !settingsOpen;
+    if (!compactWindowAppliedRef.current && !active) return;
+    compactWindowAppliedRef.current = true;
+    void bridge.setCompactWindowMode(active).catch(() => {});
+  }, [compactMode, settingsOpen]);
 
   // 撤销恢复后把焦点移回任务行
   useEffect(() => {
@@ -1384,12 +1393,7 @@ function App() {
             onPull={handlePullRemote}
           />
         ) : compactMode ? (
-          <CompactTaskList
-            state={state}
-            viewId={viewId}
-            onToggleTask={toggleTask}
-            onExit={handleExitCompact}
-          />
+          <CompactTaskList state={state} viewId={viewId} onToggleTask={toggleTask} />
         ) : (
           <>
             <TaskPane

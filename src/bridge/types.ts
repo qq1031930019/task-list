@@ -60,6 +60,10 @@ export interface NativeCommands {
   save_app_settings: { args: { settingsJson: string }; result: null };
   /** 读取本机已安装字体族名称列表 */
   list_system_fonts: { args: undefined; result: string[] };
+  /** 切换主窗口精简模式外观与窗口尺寸：隐藏标题栏并缩到最小窗口尺寸 */
+  set_compact_window_mode: { args: { enabled: boolean }; result: null };
+  /** 开始拖动主窗口（隐藏标题栏后的自定义拖动区域使用） */
+  start_main_window_drag: { args: undefined; result: null };
   /** 从 Git 远端读取 todo-state.json；远端无数据时返回 null */
   git_pull_todo_state: { args: { remoteUrl: string; branch: string }; result: string | null };
   /** 从 Git 远端读取同步配置 settings.json；远端无配置时返回 null */

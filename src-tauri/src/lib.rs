@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -16,7 +17,7 @@ use tauri::menu::{
     AboutMetadata, Menu, MenuItem, PredefinedMenuItem, Submenu, HELP_SUBMENU_ID,
     WINDOW_SUBMENU_ID,
 };
-use tauri::{AppHandle, Emitter, Manager};
+use tauri::{AppHandle, Emitter, LogicalSize, Manager, PhysicalSize};
 
 /// Rust → 前端的事件名，前端在 `src/bridge/index.ts` 中订阅
 pub const TICK_EVENT: &str = "bridge://tick";
@@ -116,6 +117,160 @@ fn now_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+/// 进入精简模式前的普通窗口尺寸，退出时恢复
+static NORMAL_WINDOW_SIZE: Mutex<Option<PhysicalSize<u32>>> = Mutex::new(None);
+
+/// 普通模式最小窗口尺寸：与 tauri.conf.json 的 minWidth / minHeight 保持一致
+const NORMAL_MIN_WINDOW_WIDTH: f64 = 880.0;
+const NORMAL_MIN_WINDOW_HEIGHT: f64 = 580.0;
+
+/// 精简模式窗口尺寸：缩小宽度形成竖向长方形窗口
+const COMPACT_WINDOW_WIDTH: f64 = 420.0;
+const COMPACT_WINDOW_HEIGHT: f64 = 580.0;
+
+/// macOS 下通过 AppKit 隐藏/恢复窗口左上角的红黄绿三个标准按钮，
+/// 保留窗口圆角、阴影与最小化能力（仍由前端按钮调用最小化）。
+#[cfg(target_os = "macos")]
+fn set_macos_titlebar_buttons_hidden(
+    window: &tauri::WebviewWindow,
+    hidden: bool,
+) -> Result<(), String> {
+    use objc2::MainThreadMarker;
+    use objc2_app_kit::{NSWindow, NSWindowButton};
+
+    let ns_window_addr = window
+        .ns_window()
+        .map_err(|err| format!("获取窗口句柄失败: {err}"))? as usize;
+
+    let apply = move |addr: usize| -> Result<(), String> {
+        if addr == 0 {
+            return Err("未找到原生窗口".to_string());
+        }
+        // 该指针来自 Tauri 的 NSWindow，生命周期由应用主窗口保证
+        let ns_window: &NSWindow = unsafe { &*(addr as *mut NSWindow) };
+        for button in [
+            NSWindowButton::CloseButton,
+            NSWindowButton::MiniaturizeButton,
+            NSWindowButton::ZoomButton,
+        ] {
+            if let Some(button) = ns_window.standardWindowButton(button) {
+                button.setHidden(hidden);
+            }
+        }
+        Ok(())
+    };
+
+    if MainThreadMarker::new().is_some() {
+        return apply(ns_window_addr);
+    }
+
+    window
+        .run_on_main_thread(move || {
+            let _ = apply(ns_window_addr);
+        })
+        .map_err(|err| format!("调度主线程失败: {err}"))
+}
+
+/// 切换主窗口精简模式外观与窗口尺寸：macOS 使用透明覆盖标题栏并隐藏红黄绿三个按钮，
+/// 其他平台隐藏窗口装饰；进入时缩到最小窗口尺寸并锁定，退出时恢复原尺寸。
+#[tauri::command]
+fn set_compact_window_mode(app: AppHandle, enabled: bool) -> Result<(), String> {
+    let window = app
+        .get_webview_window("main")
+        .ok_or_else(|| "未找到主窗口".to_string())?;
+
+    if enabled {
+        let current_size = window
+            .inner_size()
+            .map_err(|err| format!("读取窗口尺寸失败: {err}"))?;
+        {
+            let mut saved = NORMAL_WINDOW_SIZE
+                .lock()
+                .map_err(|_| "窗口尺寸状态不可用".to_string())?;
+            if saved.is_none() {
+                *saved = Some(current_size);
+            }
+        }
+        window
+            .set_min_size(Some(LogicalSize::new(
+                COMPACT_WINDOW_WIDTH,
+                COMPACT_WINDOW_HEIGHT,
+            )))
+            .map_err(|err| format!("调整精简模式最小尺寸失败: {err}"))?;
+        window
+            .set_size(LogicalSize::new(COMPACT_WINDOW_WIDTH, COMPACT_WINDOW_HEIGHT))
+            .map_err(|err| format!("设置精简模式窗口尺寸失败: {err}"))?;
+        window
+            .set_resizable(false)
+            .map_err(|err| format!("锁定窗口尺寸失败: {err}"))?;
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        const MAIN_WINDOW_TITLE: &str = "任务清单";
+        if enabled {
+            window
+                .set_title_bar_style(tauri::TitleBarStyle::Overlay)
+                .map_err(|err| format!("切换窗口标题栏样式失败: {err}"))?;
+            window
+                .set_title("")
+                .map_err(|err| format!("隐藏窗口标题失败: {err}"))?;
+            set_macos_titlebar_buttons_hidden(&window, true)?;
+        } else {
+            window
+                .set_title_bar_style(tauri::TitleBarStyle::Visible)
+                .map_err(|err| format!("恢复窗口标题栏样式失败: {err}"))?;
+            window
+                .set_title(MAIN_WINDOW_TITLE)
+                .map_err(|err| format!("恢复窗口标题失败: {err}"))?;
+            set_macos_titlebar_buttons_hidden(&window, false)?;
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        window
+            .set_decorations(!enabled)
+            .map_err(|err| format!("切换窗口边框失败: {err}"))?;
+    }
+
+    if !enabled {
+        let saved_size = {
+            let mut saved = NORMAL_WINDOW_SIZE
+                .lock()
+                .map_err(|_| "窗口尺寸状态不可用".to_string())?;
+            saved.take()
+        };
+        window
+            .set_resizable(true)
+            .map_err(|err| format!("恢复窗口尺寸可调失败: {err}"))?;
+        if let Some(size) = saved_size {
+            window
+                .set_size(size)
+                .map_err(|err| format!("恢复窗口尺寸失败: {err}"))?;
+        }
+        window
+            .set_min_size(Some(LogicalSize::new(
+                NORMAL_MIN_WINDOW_WIDTH,
+                NORMAL_MIN_WINDOW_HEIGHT,
+            )))
+            .map_err(|err| format!("恢复窗口最小尺寸失败: {err}"))?;
+    }
+
+    Ok(())
+}
+
+/// 开始拖动主窗口（隐藏标题栏后由自定义拖动区域调用）
+#[tauri::command]
+fn start_main_window_drag(app: AppHandle) -> Result<(), String> {
+    let window = app
+        .get_webview_window("main")
+        .ok_or_else(|| "未找到主窗口".to_string())?;
+    window
+        .start_dragging()
+        .map_err(|err| format!("拖动窗口失败: {err}"))
 }
 
 /// 应用默认数据目录下的文件路径
@@ -1378,7 +1533,9 @@ pub fn run() {
             git_push_team_state,
             git_check_credentials,
             git_store_credentials,
-            git_remote_revision
+            git_remote_revision,
+            set_compact_window_mode,
+            start_main_window_drag
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
