@@ -1742,6 +1742,48 @@ textarea:focus-visible { outline: none; }
   flex-direction: column;
 }
 
+/* 精简模式空状态：无待办时居中展示当前视图图标与引导文案 */
+.compact-empty {
+  flex: 1 0 auto;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 32px 28px 56px;
+  text-align: center;
+}
+
+.compact-empty__icon {
+  width: 64px;
+  height: 64px;
+  margin-bottom: 6px;
+  display: grid;
+  place-items: center;
+  border: 1px solid var(--brand-border);
+  border-radius: 50%;
+  background: linear-gradient(180deg, var(--brand-softer), var(--brand-soft));
+  color: var(--brand);
+}
+
+.compact-empty__title {
+  margin: 0;
+  font-size: calc(16px * var(--font-scale, 1));
+  font-weight: var(--font-weight-semibold, 600);
+  line-height: 1.4;
+  color: var(--text);
+  text-wrap: balance;
+}
+
+.compact-empty__text {
+  margin: 0;
+  max-width: 260px;
+  font-size: calc(13px * var(--font-scale, 1));
+  line-height: 1.65;
+  color: var(--text-tertiary);
+  text-wrap: balance;
+}
+
 .compact-list {
   flex: 1 0 auto;
   margin: 0;
@@ -3012,6 +3054,12 @@ textarea:focus-visible { outline: none; }
 
 .app-shell--themed .compact-view { background: transparent; }
 
+.app-shell--themed .compact-empty {
+  background: rgba(255, 255, 255, 0.86);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+}
+
 .app-shell--themed .compact-list {
   background: rgba(255, 255, 255, 0.86);
   backdrop-filter: blur(14px);
@@ -3048,6 +3096,12 @@ textarea:focus-visible { outline: none; }
 
 .app-shell--themed.app-shell--image .settings-card {
   background: rgba(255, 255, 255, var(--theme-card-alpha, 0.68));
+}
+
+.app-shell--themed.app-shell--image .compact-empty {
+  background: rgba(255, 255, 255, var(--theme-card-alpha, 0.68));
+  backdrop-filter: blur(var(--theme-panel-blur, 10px)) saturate(150%);
+  -webkit-backdrop-filter: blur(var(--theme-panel-blur, 10px)) saturate(150%);
 }
 
 .app-shell--themed.app-shell--image .compact-list {
@@ -3152,6 +3206,8 @@ body:has(.app-shell--dark) { background-color: #0b1220; }
   background: linear-gradient(180deg, rgba(37, 100, 207, 0.22), rgba(37, 100, 207, 0.12));
 }
 
+.app-shell--dark .compact-empty__icon { color: #7db3ff; }
+
 .app-shell--dark .meta-chip--blue:hover { background: rgba(59, 130, 246, 0.26); }
 .app-shell--dark .meta-chip--red:hover { background: rgba(244, 63, 94, 0.2); }
 .app-shell--dark .check { border-color: rgba(148, 163, 184, 0.55); }
@@ -3182,6 +3238,7 @@ body:has(.app-shell--dark) { background-color: #0b1220; }
   background: rgba(22, 32, 50, 0.84);
 }
 
+.app-shell--themed.app-shell--dark .compact-empty,
 .app-shell--themed.app-shell--dark .compact-list {
   background: rgba(22, 32, 50, 0.84);
 }
