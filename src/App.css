@@ -99,14 +99,16 @@ textarea:focus-visible { outline: none; }
 
 ::selection { background: rgba(37, 100, 207, 0.18); }
 
-/* 细滚动条 */
+/* 统一隐藏滚动条（保留滚动能力） */
 * {
-  scrollbar-width: thin;
-  scrollbar-color: #cdd3dc transparent;
+  scrollbar-width: none;
+  -ms-overflow-style: none;
 }
-*::-webkit-scrollbar { width: 8px; height: 8px; }
-*::-webkit-scrollbar-thumb { background: #cdd3dc; border-radius: 999px; }
-*::-webkit-scrollbar-thumb:hover { background: #b6bec9; }
+*::-webkit-scrollbar {
+  display: none;
+  width: 0;
+  height: 0;
+}
 
 /* ---------- 启动加载 ---------- */
 
@@ -3155,12 +3157,9 @@ body:has(.app-shell--dark) { background-color: #0b1220; }
   --important: #f87171;
   --success: #4ade80;
   --warning: #fbbf24;
-  scrollbar-color: #3b4a63 transparent;
 }
 
 .app-shell--dark ::selection { background: rgba(96, 165, 250, 0.32); }
-.app-shell--dark ::-webkit-scrollbar-thumb { background: #3b4a63; }
-.app-shell--dark ::-webkit-scrollbar-thumb:hover { background: #4b5c78; }
 
 .app-shell--dark .nav-item:hover { background: rgba(255, 255, 255, 0.07); }
 .app-shell--dark .nav-item:active { background: rgba(255, 255, 255, 0.1); }
