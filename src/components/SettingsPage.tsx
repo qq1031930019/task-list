@@ -126,6 +126,8 @@ export function SettingsPage({
   const [themeImageHistory, setThemeImageHistory] = useState<string[]>(
     Array.isArray(settings.themeImageHistory) ? settings.themeImageHistory : [],
   );
+  const [imageUrls, setImageUrls] = useState<Record<string, string>>({});
+  const loadedImageRefs = useRef<Set<string>>(new Set());
   const [themeImageScrim, setThemeImageScrim] = useState(settings.themeImageScrim);
   const [fontFamily, setFontFamily] = useState(() => sanitizeFontFamily(settings.fontFamily));
   const [fontSize, setFontSize] = useState(() => normalizeFontSize(settings.fontSize));
@@ -251,6 +253,31 @@ export function SettingsPage({
     );
     return () => window.clearTimeout(timer);
   }, [feedback]);
+
+  // 按相对引用加载背景图片内容，转为可直接展示的 Data URL
+  useEffect(() => {
+    const refs = Array.from(
+      new Set(
+        [themeImage, ...themeImageHistory].filter(
+          (item): item is string =>
+            typeof item === "string" && item.length > 0 && !item.startsWith("data:"),
+        ),
+      ),
+    ).filter((item) => !loadedImageRefs.current.has(item));
+    if (refs.length === 0) return;
+    for (const ref of refs) {
+      loadedImageRefs.current.add(ref);
+      void bridge.loadThemeImage(ref).then(
+        (url) => {
+          setImageUrls((prev) => (prev[ref] === url ? prev : { ...prev, [ref]: url }));
+        },
+        () => {
+          // 加载失败时允许后续再次尝试（如文件被移走）
+          loadedImageRefs.current.delete(ref);
+        },
+      );
+    }
+  }, [themeImage, themeImageHistory]);
 
   // 保存后设置回写（含切换目录失败后的回滚）时同步本地表单
   useEffect(() => {
@@ -517,14 +544,18 @@ export function SettingsPage({
     setFeedback(null);
     try {
       const dataUrl = await readThemeImageFile(file);
+      // 图片先写入本地 theme-images/ 目录，设置中只保存相对路径引用
+      const ref = await bridge.saveThemeImage(dataUrl);
+      loadedImageRefs.current.add(ref);
+      setImageUrls((prev) => ({ ...prev, [ref]: dataUrl }));
       setThemeImageHistory((prev) => {
         const withOld =
-          themeImage && themeImage !== dataUrl
+          themeImage && themeImage !== ref
             ? pushThemeImageHistory(prev, themeImage)
             : prev;
-        return withOld.filter((item) => item !== dataUrl);
+        return withOld.filter((item) => item !== ref);
       });
-      setThemeImage(dataUrl);
+      setThemeImage(ref);
       setThemeMode("image");
       setFeedback({
         kind: "success",
@@ -567,7 +598,12 @@ export function SettingsPage({
     const uploadedImages = themeImage
       ? [themeImage, ...themeImageHistory.filter((item) => item !== themeImage)]
       : themeImageHistory;
-    const previewImage = themeMode === "image" && hasImage ? themeImage : null;
+    const resolveImageUrl = (image: string): string =>
+      image.startsWith("data:") ? image : (imageUrls[image] ?? "");
+    const previewImage =
+      themeMode === "image" && hasImage
+        ? resolveImageUrl(themeImage) || null
+        : null;
     const previewDark = themeMode === "solid" && themeColor === DARK_THEME_COLOR_ID;
     const previewStyle = previewImage
       ? {
@@ -649,7 +685,7 @@ export function SettingsPage({
           <div>
             <h3 id="settings-appearance-title">主题与字体</h3>
             <p>
-              选择纯色背景或上传一张背景图片，并设置界面字体、字号与文字样式；配置、主题与字体设置会随设置保存在本地，开启 Git 自动同步后会一并推送到仓库。
+              选择纯色背景或上传一张背景图片，并设置界面字体、字号与文字样式；背景图片保存在本地 theme-images 文件夹，设置中只记录相对路径，开启 Git 自动同步后会随配置一起提交到仓库。
             </p>
           </div>
         </div>
@@ -801,7 +837,7 @@ export function SettingsPage({
                     </span>
                   </button>
                   <p className="settings-hint">
-                    背景图片以「填充」方式铺满窗口；上传后可预览、设为背景或删除。
+                    背景图片会保存到 theme-images 文件夹，设置中只记录相对路径；上传后可预览、设为背景或删除。
                   </p>
                 </>
               ) : (
@@ -813,9 +849,10 @@ export function SettingsPage({
                   >
                     {uploadedImages.map((image, index) => {
                       const isCurrent = image === themeImage;
+                      const imageUrl = resolveImageUrl(image);
                       return (
                         <div
-                          key={`${index}-${image.length}-${image.slice(-16)}`}
+                          key={image}
                           className={`theme-library__card${
                             isCurrent ? " theme-library__card--current" : ""
                           }`}
@@ -829,7 +866,11 @@ export function SettingsPage({
                               aria-label={`预览背景图片 ${index + 1}`}
                               title="点击预览图片"
                             >
-                              <img src={image} alt="" />
+                              {imageUrl ? (
+                                <img src={imageUrl} alt="" />
+                              ) : (
+                                <span className="theme-library__loading">加载中…</span>
+                              )}
                               {isCurrent && (
                                 <span className="theme-library__badge">
                                   <CheckIcon size={11} strokeWidth={2.6} />
@@ -1272,7 +1313,7 @@ export function SettingsPage({
           <div className="settings-card__head">
             <div>
               <h3 id="settings-git-title">远端仓库</h3>
-              <p>任务数据保存为仓库中的 todo-state.json，本地配置保存为 settings.json，使用本机 Git 凭据访问。</p>
+              <p>任务数据保存为仓库中的 todo-state.json，本地配置保存为 settings.json，背景图片保存为 theme-images/ 目录，使用本机 Git 凭据访问。</p>
             </div>
             <div className="settings-toggle">
               <span id="auto-sync-label">自动同步</span>
@@ -1402,7 +1443,7 @@ export function SettingsPage({
             )}
           </div>
           <p className="settings-hint">
-            推送会一并提交任务数据与本地配置（个人资料、外观主题、字体、字号与文字样式等，不含数据目录、自动同步开关、同步间隔与仓库设置）；拉取会用远端任务覆盖本机任务并恢复远端配置，同时保留本机数据目录、自动同步开关、同步间隔与仓库设置。
+            推送会一并提交任务数据、本地配置（个人资料、外观主题、字体、字号与文字样式等，不含数据目录、自动同步开关、同步间隔与仓库设置）以及设置中引用的背景图片（theme-images/）；拉取会用远端任务覆盖本机任务并恢复远端配置与背景图片，同时保留本机数据目录、自动同步开关、同步间隔与仓库设置。
           </p>
         </section>
       </>
@@ -1416,7 +1457,7 @@ export function SettingsPage({
           <div>
             <h3 id="settings-storage-config-title">数据目录</h3>
             <p>
-              任务文件 todo-state.json 与 Git 同步缓存保存在该目录；留空则使用应用默认数据目录。
+              任务文件 todo-state.json 与 Git 同步缓存保存在该目录；留空则使用应用默认数据目录。背景图片与 settings.json 位于应用默认数据目录的 theme-images/ 中，不受切换数据目录影响。
             </p>
           </div>
         </div>
@@ -1511,6 +1552,10 @@ export function SettingsPage({
             <li>
               <code>settings.json</code>
               <span>应用设置</span>
+            </li>
+            <li>
+              <code>theme-images/</code>
+              <span>背景图片（与 settings.json 同目录）</span>
             </li>
             <li>
               <code>git-sync/</code>
@@ -1629,7 +1674,15 @@ export function SettingsPage({
               </button>
             </div>
             <div className="theme-lightbox__image-wrap">
-              <img className="theme-lightbox__image" src={lightboxImage} alt="背景图片预览大图" />
+              <img
+                className="theme-lightbox__image"
+                src={
+                  lightboxImage.startsWith("data:")
+                    ? lightboxImage
+                    : (imageUrls[lightboxImage] ?? "")
+                }
+                alt="背景图片预览大图"
+              />
             </div>
             <div className="theme-lightbox__foot">
               <span>按 Esc 或点击空白处关闭</span>

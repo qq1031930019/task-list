@@ -59,9 +59,21 @@ export const THEME_COLORS: ThemeColorOption[] = [
   { id: DARK_THEME_COLOR_ID, label: "暗夜黑（Dark）", value: "#0b1220" },
 ];
 
-/** 背景图片以 base64 Data URL 形式随设置保存，限制大小避免设置文件膨胀 */
+/** 旧版本背景图片以 base64 Data URL 形式保存，仅供迁移读取与压缩结果限制使用 */
 export const MAX_THEME_IMAGE_LENGTH = 4_000_000;
 const THEME_IMAGE_PATTERN = /^data:image\/(?:png|jpeg|webp);base64,[A-Za-z0-9+/]+=*$/;
+/** 背景图片文件引用：相对于应用数据目录（与 settings.json 同级），如 theme-images/img-xxx.jpg */
+export const THEME_IMAGES_DIR = "theme-images";
+const THEME_IMAGE_REF_PATTERN =
+  /^theme-images\/[A-Za-z0-9][A-Za-z0-9._-]*\.(?:jpg|jpeg|png|webp)$/;
+
+export function isThemeImageRef(value: string): boolean {
+  return !value.includes("..") && THEME_IMAGE_REF_PATTERN.test(value);
+}
+
+export function isThemeImageDataUrl(value: string): boolean {
+  return value.length <= MAX_THEME_IMAGE_LENGTH && THEME_IMAGE_PATTERN.test(value);
+}
 
 /** 定时检查远端 Git 变更的间隔范围（分钟） */
 export const DEFAULT_SYNC_INTERVAL_MINUTES = 5;
@@ -93,8 +105,9 @@ export function getThemeColor(id: string): ThemeColorOption {
 
 export function sanitizeThemeImage(value: unknown): string {
   if (typeof value !== "string") return "";
-  if (value.length > MAX_THEME_IMAGE_LENGTH) return "";
-  return THEME_IMAGE_PATTERN.test(value) ? value : "";
+  if (isThemeImageRef(value)) return value;
+  // 兼容历史版本 settings.json 中的 base64 Data URL，启动时由迁移逻辑转为文件引用
+  return isThemeImageDataUrl(value) ? value : "";
 }
 
 /** 历史背景图片最多保留张数与总字符上限，避免设置文件膨胀 */
@@ -188,9 +201,9 @@ export interface AppSettings extends ProfileSettings {
   themeMode: ThemeMode;
   /** 纯色主题的色板 id */
   themeColor: string;
-  /** 背景图片 Data URL；空字符串表示未设置 */
+  /** 背景图片相对引用（theme-images/xxx.jpg）；空字符串表示未设置 */
   themeImage: string;
-  /** 历史背景图片 Data URL 列表（最新在前，不包含当前图片） */
+  /** 历史背景图片相对引用列表（最新在前，不包含当前图片） */
   themeImageHistory: string[];
   /** 背景图片透明度（百分比 0-80） */
   themeImageScrim: number;

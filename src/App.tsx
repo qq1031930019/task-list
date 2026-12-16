@@ -22,6 +22,7 @@ import {
   buildFontStack,
   buildSyncSettingsJson,
   getThemeColor,
+  isThemeImageDataUrl,
   mergeRemoteSettingsJson,
   normalizeFontSize,
   normalizeSettings,
@@ -58,6 +59,41 @@ type TeamGroupDialogState =
 
 function errorMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
+}
+
+/** 把旧版本设置中的 base64 背景图迁移为 theme-images 文件引用；无旧图时原样返回 */
+async function migrateThemeImageRefs(config: AppSettings): Promise<AppSettings> {
+  const hasLegacy = [config.themeImage, ...config.themeImageHistory].some((item) =>
+    isThemeImageDataUrl(item),
+  );
+  if (!hasLegacy) return config;
+  let changed = false;
+  try {
+    const convert = async (value: string): Promise<string> => {
+      if (!isThemeImageDataUrl(value)) return value;
+      const ref = await bridge.saveThemeImage(value);
+      changed = true;
+      return ref;
+    };
+    const themeImage = await convert(config.themeImage);
+    const themeImageHistory: string[] = [];
+    for (const item of config.themeImageHistory) {
+      themeImageHistory.push(await convert(item));
+    }
+    if (!changed) return config;
+    return normalizeSettings({ ...config, themeImage, themeImageHistory });
+  } catch {
+    return config;
+  }
+}
+
+/** 收集设置引用的背景图片相对路径（忽略残留的 base64 数据） */
+function themeImageRefs(config: AppSettings): Set<string> {
+  const refs = new Set<string>();
+  for (const value of [config.themeImage, ...config.themeImageHistory]) {
+    if (value && !isThemeImageDataUrl(value)) refs.add(value);
+  }
+  return refs;
 }
 
 function App() {
@@ -101,6 +137,7 @@ function App() {
   const [settingsSection, setSettingsSection] = useState<SettingsSection>("git");
   const [compactMode, setCompactMode] = useState(false);
   const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
+  const [themeImageUrl, setThemeImageUrl] = useState("");
   const [settingsReady, setSettingsReady] = useState(false);
   const [syncError, setSyncError] = useState<string | null>(null);
   const lastSyncedJsonRef = useRef<string | null>(null);
@@ -153,21 +190,31 @@ function App() {
     return () => window.cancelAnimationFrame(frame);
   }, [state]);
 
-  // 启动时读取本地设置
+  // 启动时读取本地设置，并把旧版 base64 背景图迁移为 theme-images 文件引用
   useEffect(() => {
     let cancelled = false;
     bridge
       .loadAppSettings()
-      .then((raw) => {
+      .then(async (raw) => {
         if (cancelled) return;
         if (raw) {
           try {
-            setSettings(sanitizeSettings(JSON.parse(raw)));
+            const stored = sanitizeSettings(JSON.parse(raw));
+            const migrated = await migrateThemeImageRefs(stored);
+            if (cancelled) return;
+            setSettings(migrated);
+            if (migrated !== stored) {
+              try {
+                await bridge.saveAppSettings(JSON.stringify(migrated));
+              } catch {
+                // 迁移结果保存失败时保留内存中的新引用，下次保存会写入
+              }
+            }
           } catch {
             // 设置文件损坏时回退到默认设置
           }
         }
-        setSettingsReady(true);
+        if (!cancelled) setSettingsReady(true);
       })
       .catch((loadError: unknown) => {
         if (cancelled) return;
@@ -178,6 +225,31 @@ function App() {
       cancelled = true;
     };
   }, []);
+
+  // 按当前背景图片相对引用读取文件并转为可渲染的 Data URL
+  useEffect(() => {
+    const imageRef = settings.themeImage;
+    if (!imageRef) {
+      setThemeImageUrl("");
+      return;
+    }
+    if (isThemeImageDataUrl(imageRef)) {
+      setThemeImageUrl(imageRef);
+      return;
+    }
+    let cancelled = false;
+    bridge
+      .loadThemeImage(imageRef)
+      .then((url) => {
+        if (!cancelled) setThemeImageUrl(url);
+      })
+      .catch(() => {
+        if (!cancelled) setThemeImageUrl("");
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [settings.themeImage]);
 
   // 建立本地数据、配置与远端同步的基线，避免启动后立即推送
   useEffect(() => {
@@ -536,6 +608,13 @@ function App() {
         setSettings({ ...next, dataDir: settings.dataDir });
         return { error: switched.error, message: null };
       }
+      // 删除不再被引用的背景图片文件，避免 theme-images/ 残留无用图片
+      const previousRefs = themeImageRefs(settings);
+      const nextRefs = themeImageRefs(next);
+      for (const ref of previousRefs) {
+        if (nextRefs.has(ref)) continue;
+        void bridge.deleteThemeImage(ref).catch(() => {});
+      }
       setSettings(next);
       setSyncError(null);
       return {
@@ -543,7 +622,7 @@ function App() {
         message: switched.message ? `设置已保存，${switched.message}` : "设置已保存",
       };
     },
-    [settings.dataDir, syncDataDir],
+    [settings, syncDataDir],
   );
 
   const handlePushRemote = useCallback(
@@ -613,7 +692,9 @@ function App() {
         let mergedSettings = config;
         if (rawSettings) {
           try {
-            mergedSettings = mergeRemoteSettingsJson(rawSettings, config);
+            mergedSettings = await migrateThemeImageRefs(
+              mergeRemoteSettingsJson(rawSettings, config),
+            );
           } catch (settingsError: unknown) {
             setSettings(config);
             return { error: errorMessage(settingsError), message: null };
@@ -730,7 +811,9 @@ function App() {
     if (!remoteSettingsUnchanged && rawSettings) {
       let mergedSettings: AppSettings;
       try {
-        mergedSettings = mergeRemoteSettingsJson(rawSettings, latestSettings);
+        mergedSettings = await migrateThemeImageRefs(
+          mergeRemoteSettingsJson(rawSettings, latestSettings),
+        );
       } catch (settingsError: unknown) {
         setSyncError(`定时同步远端配置失败：${errorMessage(settingsError)}`);
         return;
@@ -1319,7 +1402,7 @@ function App() {
   };
 
   const themeColor = getThemeColor(settings.themeColor);
-  const hasThemeImage = settings.themeMode === "image" && settings.themeImage.length > 0;
+  const hasThemeImage = settings.themeMode === "image" && themeImageUrl.length > 0;
   const hasCustomSolid = settings.themeMode === "solid" && settings.themeColor !== "default";
   const themed = hasThemeImage || hasCustomSolid;
   const isDarkTheme = settings.themeMode === "solid" && settings.themeColor === DARK_THEME_COLOR_ID;
@@ -1330,7 +1413,7 @@ function App() {
   const themeStyle = themed
     ? ({
         "--theme-bg": themeColor.value,
-        "--theme-image": hasThemeImage ? `url("${settings.themeImage}")` : "none",
+        "--theme-image": hasThemeImage ? `url("${themeImageUrl}")` : "none",
         "--theme-scrim": String(settings.themeImageScrim / 100),
         "--theme-panel-alpha": panelAlpha.toFixed(2),
         "--theme-panel-alpha-strong": panelAlphaStrong.toFixed(2),

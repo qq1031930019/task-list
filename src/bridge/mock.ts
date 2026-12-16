@@ -25,6 +25,18 @@ export function mockOnTick(listener: TickListener): () => void {
 
 const TODO_STORAGE_KEY = "task-list.todo-state";
 const SETTINGS_STORAGE_KEY = "task-list.settings";
+const THEME_IMAGE_REF_PATTERN =
+  /^theme-images\/[A-Za-z0-9][A-Za-z0-9._-]*\.(?:jpg|jpeg|png|webp)$/;
+
+function themeImageStorageKey(imageRef: string): string {
+  return `task-list.theme-image:${imageRef}`;
+}
+
+function assertThemeImageRef(imageRef: string): void {
+  if (imageRef.includes("..") || !THEME_IMAGE_REF_PATTERN.test(imageRef)) {
+    throw "背景图片引用格式无效";
+  }
+}
 
 /** 把旧项目名 dev-box.* 的浏览器本地存储迁移到 task-list.*，避免预览数据丢失 */
 function migrateLegacyStorage(): void {
@@ -231,6 +243,42 @@ const handlers: MockHandlers = {
     } catch (error) {
       if (typeof error === "string") throw error;
       throw "浏览器本地存储写入失败";
+    }
+    return null;
+  },
+
+  save_theme_image: async ({ dataUrl }) => {
+    const match = /^data:image\/(jpeg|jpg|png|webp);base64,/.exec(dataUrl.trim());
+    if (!match) throw "图片数据格式无效";
+    const subtype = match[1];
+    const ext = subtype === "png" ? "png" : subtype === "webp" ? "webp" : "jpg";
+    const ref = `theme-images/img-${hashRevision(dataUrl)}-${dataUrl.length.toString(16)}.${ext}`;
+    try {
+      window.localStorage.setItem(themeImageStorageKey(ref), dataUrl);
+    } catch {
+      throw "浏览器模拟背景图片保存失败";
+    }
+    return ref;
+  },
+
+  load_theme_image: async ({ imageRef }) => {
+    assertThemeImageRef(imageRef);
+    let raw: string | null = null;
+    try {
+      raw = window.localStorage.getItem(themeImageStorageKey(imageRef));
+    } catch {
+      throw "浏览器模拟背景图片读取失败";
+    }
+    if (!raw) throw "背景图片文件不存在，请重新上传";
+    return raw;
+  },
+
+  delete_theme_image: async ({ imageRef }) => {
+    assertThemeImageRef(imageRef);
+    try {
+      window.localStorage.removeItem(themeImageStorageKey(imageRef));
+    } catch {
+      // 存储不可用时忽略删除失败
     }
     return null;
   },

@@ -58,6 +58,12 @@ export interface NativeCommands {
   load_app_settings: { args: undefined; result: string | null };
   /** 保存设置 JSON（应用数据目录 settings.json） */
   save_app_settings: { args: { settingsJson: string }; result: null };
+  /** 保存背景图片（Data URL）到本地 theme-images/ 目录，返回 settings.json 中的相对引用 */
+  save_theme_image: { args: { dataUrl: string }; result: string };
+  /** 按相对引用读取背景图片，返回 Data URL 供界面渲染 */
+  load_theme_image: { args: { imageRef: string }; result: string };
+  /** 删除不再使用的背景图片文件 */
+  delete_theme_image: { args: { imageRef: string }; result: null };
   /** 读取本机已安装字体族名称列表 */
   list_system_fonts: { args: undefined; result: string[] };
   /** 切换主窗口精简模式外观与窗口尺寸：隐藏标题栏并缩到最小窗口尺寸 */

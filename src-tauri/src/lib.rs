@@ -12,6 +12,7 @@ use std::process::{Command, Output, Stdio};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use serde::{Deserialize, Serialize};
 use tauri::menu::{
     AboutMetadata, Menu, MenuItem, PredefinedMenuItem, Submenu, HELP_SUBMENU_ID,
@@ -358,6 +359,235 @@ fn save_todo_state(app: AppHandle, state_json: String) -> Result<(), String> {
 /// 设置文件路径：应用数据目录下的 settings.json
 fn settings_path(app: &AppHandle) -> Result<PathBuf, String> {
     app_data_file(app, "settings.json")
+}
+
+/// 背景图片目录：与 settings.json 同处应用默认数据目录，设置中只保存 `theme-images/xxx.jpg` 相对引用，
+/// 因此切换任务数据目录不会影响背景图片，跨设备 Git 同步也不会出现本机绝对路径
+const THEME_IMAGES_DIR: &str = "theme-images";
+
+fn theme_images_dir(app: &AppHandle) -> Result<PathBuf, String> {
+    let dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|err| format!("无法定位应用数据目录: {err}"))?;
+    Ok(dir.join(THEME_IMAGES_DIR))
+}
+
+fn theme_image_file_name(image_ref: &str) -> Result<&str, String> {
+    let prefix = format!("{THEME_IMAGES_DIR}/");
+    let name = image_ref
+        .strip_prefix(&prefix)
+        .ok_or_else(|| "背景图片引用格式无效".to_string())?;
+    let valid_ext = name.ends_with(".jpg")
+        || name.ends_with(".jpeg")
+        || name.ends_with(".png")
+        || name.ends_with(".webp");
+    if name.is_empty()
+        || name.contains("..")
+        || !valid_ext
+        || !name
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.'))
+    {
+        return Err("背景图片引用格式无效".to_string());
+    }
+    Ok(name)
+}
+
+fn theme_image_mime(name: &str) -> &'static str {
+    if name.ends_with(".png") {
+        "image/png"
+    } else if name.ends_with(".webp") {
+        "image/webp"
+    } else {
+        "image/jpeg"
+    }
+}
+
+/// 解析 Data URL 为扩展名与原始字节，仅接受 JPEG/PNG/WebP
+fn decode_theme_image_data_url(data_url: &str) -> Result<(&'static str, Vec<u8>), String> {
+    let trimmed = data_url.trim();
+    let rest = trimmed
+        .strip_prefix("data:image/")
+        .ok_or_else(|| "图片数据格式无效".to_string())?;
+    let (meta, payload) = rest
+        .split_once(',')
+        .ok_or_else(|| "图片数据格式无效".to_string())?;
+    let subtype = meta
+        .strip_suffix(";base64")
+        .ok_or_else(|| "图片数据格式无效".to_string())?;
+    let ext = match subtype {
+        "jpeg" | "jpg" => "jpg",
+        "png" => "png",
+        "webp" => "webp",
+        _ => return Err("仅支持 JPEG、PNG、WebP 背景图片".to_string()),
+    };
+    let bytes = BASE64
+        .decode(payload.trim())
+        .map_err(|_| "图片数据解码失败".to_string())?;
+    if bytes.is_empty() {
+        return Err("图片内容为空".to_string());
+    }
+    if bytes.len() > 20 * 1024 * 1024 {
+        return Err("图片文件过大".to_string());
+    }
+    Ok((ext, bytes))
+}
+
+fn hash_theme_image_bytes(bytes: &[u8]) -> String {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+
+    let mut hasher = DefaultHasher::new();
+    bytes.hash(&mut hasher);
+    format!("{:016x}", hasher.finish())
+}
+
+/// 保存背景图片到应用数据目录 theme-images/，返回 settings.json 中的相对引用
+#[tauri::command]
+fn save_theme_image(app: AppHandle, data_url: String) -> Result<String, String> {
+    let (ext, bytes) = decode_theme_image_data_url(&data_url)?;
+    let dir = theme_images_dir(&app)?;
+    std::fs::create_dir_all(&dir).map_err(|err| format!("创建背景图片目录失败: {err}"))?;
+    let name = format!("img-{}.{ext}", hash_theme_image_bytes(&bytes));
+    let path = dir.join(&name);
+    if !path.is_file() {
+        let staging = dir.join(format!("{name}.tmp"));
+        std::fs::write(&staging, &bytes).map_err(|err| format!("保存背景图片失败: {err}"))?;
+        std::fs::rename(&staging, &path).map_err(|err| format!("保存背景图片失败: {err}"))?;
+    }
+    Ok(format!("{THEME_IMAGES_DIR}/{name}"))
+}
+
+/// 按相对引用读取背景图片，返回可直接用于界面渲染的 Data URL
+#[tauri::command]
+fn load_theme_image(app: AppHandle, image_ref: String) -> Result<String, String> {
+    let name = theme_image_file_name(&image_ref)?;
+    let path = theme_images_dir(&app)?.join(name);
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Err("背景图片文件不存在，请重新上传".to_string());
+        }
+        Err(err) => return Err(format!("读取背景图片失败: {err}")),
+    };
+    Ok(format!(
+        "data:{};base64,{}",
+        theme_image_mime(name),
+        BASE64.encode(bytes)
+    ))
+}
+
+#[tauri::command]
+fn delete_theme_image(app: AppHandle, image_ref: String) -> Result<(), String> {
+    let name = theme_image_file_name(&image_ref)?;
+    let path = theme_images_dir(&app)?.join(name);
+    match std::fs::remove_file(&path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(format!("删除背景图片失败: {err}")),
+    }
+}
+
+/// 从 settings.json 内容中提取当前引用的背景图片相对路径（去重且过滤非法引用）
+fn collect_theme_image_refs(settings_json: &str) -> Vec<String> {
+    let Ok(parsed) = serde_json::from_str::<serde_json::Value>(settings_json) else {
+        return Vec::new();
+    };
+    let mut refs: Vec<String> = Vec::new();
+    let mut push_ref = |value: Option<&str>| {
+        if let Some(value) = value {
+            if theme_image_file_name(value).is_ok() && !refs.iter().any(|item| item == value) {
+                refs.push(value.to_string());
+            }
+        }
+    };
+    push_ref(parsed.get("themeImage").and_then(|value| value.as_str()));
+    if let Some(history) = parsed
+        .get("themeImageHistory")
+        .and_then(|value| value.as_array())
+    {
+        for item in history {
+            push_ref(item.as_str());
+        }
+    }
+    refs
+}
+
+/// 把配置引用的背景图片写入 Git 缓存仓库的 theme-images/ 目录，并清理仓库中不再引用的旧图
+fn sync_theme_images_to_repo(
+    app: &AppHandle,
+    repo_dir: &Path,
+    settings_json: &str,
+) -> Result<(), String> {
+    let refs = collect_theme_image_refs(settings_json);
+    let local_dir = theme_images_dir(app)?;
+    let repo_images = repo_dir.join(THEME_IMAGES_DIR);
+    std::fs::create_dir_all(&repo_images)
+        .map_err(|err| format!("创建同步图片目录失败: {err}"))?;
+
+    let expected_names: Vec<String> = refs
+        .iter()
+        .filter_map(|image_ref| theme_image_file_name(image_ref).ok().map(str::to_string))
+        .collect();
+    if let Ok(entries) = std::fs::read_dir(&repo_images) {
+        for entry in entries.flatten() {
+            let file_name = entry.file_name();
+            let Some(name) = file_name.to_str() else { continue };
+            if entry.path().is_file() && !expected_names.iter().any(|item| item == name) {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+
+    for image_ref in &refs {
+        let Ok(name) = theme_image_file_name(image_ref) else {
+            continue;
+        };
+        let bytes = match std::fs::read(local_dir.join(name)) {
+            Ok(bytes) => bytes,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(format!("读取本地背景图片失败: {err}")),
+        };
+        std::fs::write(repo_images.join(name), &bytes)
+            .map_err(|err| format!("写入同步背景图片失败: {err}"))?;
+    }
+    Ok(())
+}
+
+/// 从已 fetch 的 FETCH_HEAD 中拉取配置引用的背景图片到本地 theme-images/
+fn pull_theme_images_from_fetch(
+    app: &AppHandle,
+    repo_dir: &Path,
+    refs: &[String],
+) -> Result<(), String> {
+    if refs.is_empty() {
+        return Ok(());
+    }
+    let local_dir = theme_images_dir(app)?;
+    std::fs::create_dir_all(&local_dir)
+        .map_err(|err| format!("创建背景图片目录失败: {err}"))?;
+    for image_ref in refs {
+        let Ok(name) = theme_image_file_name(image_ref) else {
+            continue;
+        };
+        let object = format!("FETCH_HEAD:{image_ref}");
+        let check = run_git(repo_dir, &["cat-file", "-e", &object])?;
+        if !check.status.success() {
+            continue;
+        }
+        let output = run_git(repo_dir, &["show", &object])?;
+        if !output.status.success() {
+            continue;
+        }
+        let target = local_dir.join(name);
+        let staging = local_dir.join(format!("{name}.tmp"));
+        std::fs::write(&staging, &output.stdout)
+            .map_err(|err| format!("保存远端背景图片失败: {err}"))?;
+        std::fs::rename(&staging, &target)
+            .map_err(|err| format!("保存远端背景图片失败: {err}"))?;
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -736,7 +966,15 @@ fn pull_app_settings(
     remote_url: &str,
     branch: &str,
 ) -> Result<Option<String>, String> {
-    pull_repo_file(app, remote_url, branch, SETTINGS_SYNC_FILE)
+    let _guard = lock_git_sync();
+    let credential = local_credential_for_remote(app, remote_url);
+    let dir = ensure_git_repo(app, remote_url)?;
+    let raw = pull_repo_file_from_dir(&dir, branch, SETTINGS_SYNC_FILE, credential.as_ref())?;
+    if let Some(settings_json) = raw.as_deref() {
+        let refs = collect_theme_image_refs(settings_json);
+        pull_theme_images_from_fetch(app, &dir, &refs)?;
+    }
+    Ok(raw)
 }
 
 #[tauri::command]
@@ -1224,6 +1462,9 @@ fn push_todo_state(
             std::fs::write(&settings_path, settings_json.as_bytes())
                 .map_err(|err| format!("写入同步配置失败: {err}"))?;
             files.push(SETTINGS_SYNC_FILE);
+            // 背景图片与 settings.json 一起提交到仓库 theme-images/ 目录
+            sync_theme_images_to_repo(app, &dir, settings_json)?;
+            files.push(THEME_IMAGES_DIR);
         }
     }
 
@@ -1525,6 +1766,9 @@ pub fn run() {
             save_todo_state,
             load_app_settings,
             save_app_settings,
+            save_theme_image,
+            load_theme_image,
+            delete_theme_image,
             list_system_fonts,
             git_pull_todo_state,
             git_pull_app_settings,

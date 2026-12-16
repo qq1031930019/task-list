@@ -65,6 +65,11 @@ export const bridge = {
   loadAppSettings: () => callCommand("load_app_settings", undefined),
   saveAppSettings: (settingsJson: string) =>
     callCommand("save_app_settings", { settingsJson }),
+  saveThemeImage: (dataUrl: string) => callCommand("save_theme_image", { dataUrl }),
+  loadThemeImage: (imageRef: string) =>
+    callCommand("load_theme_image", { imageRef }),
+  deleteThemeImage: (imageRef: string) =>
+    callCommand("delete_theme_image", { imageRef }),
   listSystemFonts: () => callCommand("list_system_fonts", undefined),
   setCompactWindowMode: (enabled: boolean) =>
     callCommand("set_compact_window_mode", { enabled }),
